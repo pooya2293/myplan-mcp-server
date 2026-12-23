@@ -344,6 +344,47 @@ describe('OAuth 2.1 Authentication & Token Lifecycle', () => {
     );
   });
 
+  it('allows only the exact MCP Inspector callback over HTTP in production while preserving HTTPS allowlist rules', async () => {
+    const prodConfig = loadConfig({
+      NODE_ENV: 'production',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://myplan-mcp.example.com',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES:
+        'https://chatgpt.com/connector_platform_oauth_redirect,https://chat.openai.com/aip/',
+    });
+    const prodOAuth = new OAuthService(prodConfig, new OAuthTokenStore(), null);
+
+    // Exact MCP Inspector callback allowed in production
+    assert.equal(prodOAuth.isRedirectUriAllowed('http://127.0.0.1:6274/oauth/callback'), true);
+    const inspectorClient = await prodOAuth.registerDynamicClient({
+      client_name: 'MCP Inspector',
+      redirect_uris: ['http://127.0.0.1:6274/oauth/callback'],
+    });
+    assert.deepEqual(inspectorClient.redirect_uris, ['http://127.0.0.1:6274/oauth/callback']);
+
+    // Other HTTP URLs, localhost, ports, paths, queries, and fragments rejected in production
+    for (const rejected of [
+      'http://127.0.0.1:6274/oauth/callback/',
+      'http://127.0.0.1:6274/oauth/callback?extra=1',
+      'http://127.0.0.1:6274/oauth/callback#frag',
+      'http://127.0.0.1:6274/other',
+      'http://127.0.0.1:3000/oauth/callback',
+      'http://localhost:6274/oauth/callback',
+      'http://evil.example.com/oauth/callback',
+      'https://evil.example.com/connector_platform_oauth_redirect',
+    ]) {
+      assert.equal(prodOAuth.isRedirectUriAllowed(rejected), false, `Expected rejected: ${rejected}`);
+    }
+
+    // Existing allowed HTTPS redirects remain permitted
+    assert.equal(
+      prodOAuth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect/test'),
+      true,
+    );
+    assert.equal(prodOAuth.isRedirectUriAllowed('https://chat.openai.com/aip/g-123/oauth/callback'), true);
+  });
+
   it('immediately invalidates tokens on explicit revocation', async () => {
     const { oauth } = createTestOAuth();
     const client = await oauth.registerDynamicClient({

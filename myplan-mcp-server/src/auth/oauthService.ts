@@ -97,6 +97,8 @@ export class OAuthService {
   }
 
   isRedirectUriAllowed(uri: string): boolean {
+    if (uri === 'http://127.0.0.1:6274/oauth/callback') return true;
+
     let parsed: URL;
     try {
       parsed = new URL(uri);
