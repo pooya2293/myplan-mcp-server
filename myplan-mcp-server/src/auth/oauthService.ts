@@ -1,0 +1,628 @@
+import crypto from 'node:crypto';
+import type { ServerConfig } from '../config/env.js';
+import { IdentityVerificationError, type IdentityVerifier } from './googleVerifier.js';
+import {
+  computePkceS256Challenge,
+  generateOpaqueToken,
+  sha256Hex,
+  timingSafeEqualHex,
+  type OAuthStore,
+} from './tokenStore.js';
+import {
+  ALL_SCOPES,
+  type AccountLinkRecord,
+  type AuthenticatedUser,
+  type OAuthScope,
+  type RegisteredClient,
+} from './types.js';
+
+export class OAuthError extends Error {
+  constructor(
+    public readonly oauthError: string,
+    message: string,
+    public readonly statusCode = 400,
+  ) {
+    super(message);
+    this.name = 'OAuthError';
+  }
+}
+
+export interface TokenPairResponse {
+  access_token: string;
+  token_type: 'Bearer';
+  expires_in: number;
+  refresh_token: string;
+  scope: string;
+}
+
+export class OAuthService {
+  private readonly seedPromise: Promise<void>;
+
+  constructor(
+    private readonly config: ServerConfig,
+    private readonly store: OAuthStore,
+    private readonly verifier: IdentityVerifier | null,
+  ) {
+    // Seed any pre-configured allowed clients with no hardcoded secrets.
+    this.seedPromise = this.seedAllowedClients();
+  }
+
+  private async seedAllowedClients(): Promise<void> {
+    for (const clientId of this.config.oauthAllowedClientIds) {
+      const existing = await this.store.getClient(clientId);
+      if (!existing) {
+        await this.store.registerClient({
+          clientId,
+          clientSecretHash: null,
+          clientName: 'Pre-registered MCP Client',
+          redirectUris: [...this.config.oauthAllowedRedirectPrefixes],
+          createdAt: Date.now(),
+        });
+      }
+    }
+  }
+
+  private async ensureSeeded(): Promise<void> {
+    await this.seedPromise;
+  }
+
+  getGoogleCallbackUri(): string {
+    return `${this.config.publicBaseUrl}/oauth/google/callback`;
+  }
+
+  getAuthorizationServerMetadata() {
+    const base = this.config.publicBaseUrl;
+    return {
+      issuer: base,
+      authorization_endpoint: `${base}/oauth/authorize`,
+      token_endpoint: `${base}/oauth/token`,
+      revocation_endpoint: `${base}/oauth/revoke`,
+      ...(this.config.oauthEnableDcr ? { registration_endpoint: `${base}/oauth/register` } : {}),
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      scopes_supported: ALL_SCOPES,
+    };
+  }
+
+  getProtectedResourceMetadata() {
+    const base = this.config.publicBaseUrl;
+    return {
+      resource: `${base}/mcp`,
+      authorization_servers: [base],
+      scopes_supported: ALL_SCOPES,
+      bearer_methods_supported: ['header'],
+    };
+  }
+
+  isRedirectUriAllowed(uri: string): boolean {
+    let parsed: URL;
+    try {
+      parsed = new URL(uri);
+    } catch {
+      return false;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const isLocalLoopback =
+      this.config.nodeEnv !== 'production' &&
+      parsed.protocol === 'http:' &&
+      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+
+    if (!isHttps && !isLocalLoopback) return false;
+    if (this.config.nodeEnv !== 'production' && isLocalLoopback) return true;
+
+    return this.config.oauthAllowedRedirectPrefixes.some((prefix) => uri.startsWith(prefix));
+  }
+
+  async registerDynamicClient(input: {
+    client_name?: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method?: 'none' | 'client_secret_post';
+  }): Promise<{
+    client_id: string;
+    client_secret?: string;
+    client_name: string;
+    redirect_uris: string[];
+    token_endpoint_auth_method: 'none' | 'client_secret_post';
+  }> {
+    await this.ensureSeeded();
+    if (!this.config.oauthEnableDcr) {
+      throw new OAuthError('invalid_request', 'Dynamic client registration is disabled.', 403);
+    }
+    if (input.redirect_uris.length === 0) {
+      throw new OAuthError('invalid_redirect_uri', 'At least one redirect_uri is required.');
+    }
+    for (const uri of input.redirect_uris) {
+      if (!this.isRedirectUriAllowed(uri)) {
+        throw new OAuthError('invalid_redirect_uri', `Redirect URI is not permitted: ${uri}`);
+      }
+    }
+
+    const authMethod = input.token_endpoint_auth_method ?? 'none';
+    const clientId = generateOpaqueToken('mcp_client');
+    const rawSecret = authMethod === 'client_secret_post' ? generateOpaqueToken('mcp_secret') : null;
+
+    const record: RegisteredClient = {
+      clientId,
+      clientSecretHash: rawSecret ? sha256Hex(rawSecret) : null,
+      clientName: input.client_name?.trim() || 'ChatGPT',
+      redirectUris: input.redirect_uris,
+      createdAt: Date.now(),
+    };
+    await this.store.registerClient(record);
+
+    return {
+      client_id: clientId,
+      ...(rawSecret ? { client_secret: rawSecret } : {}),
+      client_name: record.clientName,
+      redirect_uris: record.redirectUris,
+      token_endpoint_auth_method: authMethod,
+    };
+  }
+
+  parseScopes(scopeStr?: string): OAuthScope[] {
+    if (!scopeStr || scopeStr.trim().length === 0) return [...ALL_SCOPES];
+    const requested = scopeStr
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const valid = requested.filter((s): s is OAuthScope =>
+      (ALL_SCOPES as string[]).includes(s),
+    );
+    if (valid.length === 0) {
+      throw new OAuthError('invalid_scope', 'Requested OAuth scopes are not supported.');
+    }
+    return Array.from(new Set(valid));
+  }
+
+  async validateAuthorizeRequest(params: {
+    response_type: string;
+    client_id: string;
+    redirect_uri: string;
+    state: string;
+    code_challenge: string;
+    code_challenge_method: string;
+    scope?: string;
+    resource?: string;
+  }): Promise<{ client: RegisteredClient; scopes: OAuthScope[] }> {
+    await this.ensureSeeded();
+    if (params.response_type !== 'code') {
+      throw new OAuthError('unsupported_response_type', 'Only response_type=code is supported.');
+    }
+    if (params.code_challenge_method !== 'S256' || !params.code_challenge) {
+      throw new OAuthError('invalid_request', 'PKCE S256 code_challenge is mandatory.');
+    }
+    if (!params.state || params.state.length < 8) {
+      throw new OAuthError('invalid_request', 'A CSRF state parameter is required.');
+    }
+
+    const client = await this.store.getClient(params.client_id);
+    if (!client) {
+      throw new OAuthError('invalid_client', 'Unknown OAuth client_id.', 401);
+    }
+
+    const matchesRegistered = client.redirectUris.some(
+      (allowed) => params.redirect_uri === allowed || params.redirect_uri.startsWith(allowed),
+    );
+    if (!matchesRegistered || !this.isRedirectUriAllowed(params.redirect_uri)) {
+      throw new OAuthError('invalid_redirect_uri', 'redirect_uri is not allowed for this client.');
+    }
+
+    const scopes = this.parseScopes(params.scope);
+    return { client, scopes };
+  }
+
+  /**
+   * Step 1 of the dedicated Google Sign-In experience: saves a durable pending
+   * login session bound to an HttpOnly browser nonce cookie (no caller email/UID accepted).
+   */
+  async createPendingGoogleLogin(params: {
+    clientId: string;
+    clientName: string;
+    redirectUri: string;
+    clientState: string;
+    codeChallenge: string;
+    scopes: OAuthScope[];
+    resource?: string;
+  }): Promise<{ pendingState: string; browserNonce: string; clientName: string; scopes: OAuthScope[] }> {
+    const googleState = crypto.randomBytes(32).toString('base64url');
+    const browserNonce = crypto.randomBytes(32).toString('base64url');
+
+    await this.store.savePendingLogin({
+      nonceHash: sha256Hex(browserNonce),
+      clientId: params.clientId,
+      clientName: params.clientName,
+      redirectUri: params.redirectUri,
+      clientState: params.clientState,
+      codeChallenge: params.codeChallenge,
+      codeChallengeMethod: 'S256',
+      scopes: params.scopes,
+      resource: params.resource,
+      googleState,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    return {
+      pendingState: googleState,
+      browserNonce,
+      clientName: params.clientName,
+      scopes: params.scopes,
+    };
+  }
+
+  private buildGoogleAuthorizeUrl(googleState: string): string {
+    if (!this.config.googleOAuthClientId) {
+      throw new OAuthError(
+        'server_error',
+        'GOOGLE_OAUTH_CLIENT_ID is not configured on the server.',
+        500,
+      );
+    }
+
+    const query = new URLSearchParams({
+      client_id: this.config.googleOAuthClientId,
+      redirect_uri: this.getGoogleCallbackUri(),
+      response_type: 'code',
+      scope: 'openid email profile',
+      state: googleState,
+      // Always let the user explicitly pick their MyPlan Google account
+      // (which does not need to match the account used in ChatGPT).
+      prompt: 'select_account',
+    });
+
+    return `https://accounts.google.com/o/oauth2/v2/auth?${query.toString()}`;
+  }
+
+  /**
+   * Step 2: triggered when the user clicks "Continue with Google" on the
+   * dedicated MyPlan Sign-In page. Verifies browser CSRF cookie binding before
+   * redirecting to Google Sign-In.
+   */
+  async buildGoogleAuthorizeUrlForPending(
+    googleState: string,
+    cookieNonce: string,
+  ): Promise<string> {
+    const pending = await this.store.peekPendingLogin(googleState, cookieNonce);
+    if (!pending) {
+      throw new OAuthError(
+        'invalid_request',
+        'Your sign-in session expired or could not be verified. Please reconnect from ChatGPT.',
+        400,
+      );
+    }
+    return this.buildGoogleAuthorizeUrl(pending.googleState);
+  }
+
+  /** Convenience helper combining pending login creation + Google authorize URL generation. */
+  async startGoogleAuthorization(params: {
+    clientId: string;
+    clientName?: string;
+    redirectUri: string;
+    clientState: string;
+    codeChallenge: string;
+    scopes: OAuthScope[];
+    resource?: string;
+  }): Promise<{ googleAuthorizeUrl: string; browserNonce: string; pendingState: string }> {
+    const pending = await this.createPendingGoogleLogin({
+      clientId: params.clientId,
+      clientName: params.clientName ?? 'ChatGPT',
+      redirectUri: params.redirectUri,
+      clientState: params.clientState,
+      codeChallenge: params.codeChallenge,
+      scopes: params.scopes,
+      resource: params.resource,
+    });
+    return {
+      googleAuthorizeUrl: this.buildGoogleAuthorizeUrl(pending.pendingState),
+      browserNonce: pending.browserNonce,
+      pendingState: pending.pendingState,
+    };
+  }
+
+  async completeGoogleCallback(
+    googleState: string,
+    cookieNonce: string,
+    googleCode: string,
+  ): Promise<{ redirectUrl: string }> {
+    const pending = await this.store.consumePendingLogin(googleState, cookieNonce);
+    if (!pending) {
+      throw new OAuthError(
+        'invalid_request',
+        'Invalid or expired OAuth state/nonce binding. Please reconnect from ChatGPT.',
+        400,
+      );
+    }
+    if (!this.verifier) {
+      throw new OAuthError('server_error', 'Identity verifier is not configured.', 500);
+    }
+
+    let identity;
+    try {
+      identity = await this.verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+        googleCode,
+        this.getGoogleCallbackUri(),
+      );
+    } catch (err) {
+      if (err instanceof IdentityVerificationError) {
+        throw new OAuthError('access_denied', err.message, err.statusCode);
+      }
+      throw new OAuthError(
+        'server_error',
+        'Unable to verify your Google and MyPlan account at this time.',
+        500,
+      );
+    }
+
+    const rawCode = await this.issueAuthorizationCode({
+      clientId: pending.clientId,
+      redirectUri: pending.redirectUri,
+      codeChallenge: pending.codeChallenge,
+      scopes: pending.scopes,
+      firebaseUid: identity.firebaseUid,
+      email: identity.email,
+      displayName: identity.displayName,
+      resource: pending.resource,
+    });
+
+    const target = new URL(pending.redirectUri);
+    target.searchParams.set('code', rawCode);
+    target.searchParams.set('state', pending.clientState);
+    return { redirectUrl: target.toString() };
+  }
+
+  /** Issues a short-lived, single-use authorization code bound to PKCE challenge & Firebase UID. */
+  async issueAuthorizationCode(input: {
+    clientId: string;
+    redirectUri: string;
+    codeChallenge: string;
+    scopes: OAuthScope[];
+    firebaseUid: string;
+    email: string;
+    displayName: string | null;
+    resource?: string;
+  }): Promise<string> {
+    const rawCode = generateOpaqueToken('mcp_code');
+    await this.store.saveAuthCode({
+      codeHash: sha256Hex(rawCode),
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+      codeChallenge: input.codeChallenge,
+      codeChallengeMethod: 'S256',
+      scopes: input.scopes,
+      firebaseUid: input.firebaseUid,
+      email: input.email,
+      displayName: input.displayName,
+      resource: input.resource,
+      expiresAt: Date.now() + this.config.authCodeTtlSeconds * 1000,
+      used: false,
+    });
+    return rawCode;
+  }
+
+  private async verifyClientCredentials(
+    clientId: string,
+    clientSecret?: string,
+  ): Promise<RegisteredClient> {
+    await this.ensureSeeded();
+    const client = await this.store.getClient(clientId);
+    if (!client) {
+      throw new OAuthError('invalid_client', 'Unknown client_id.', 401);
+    }
+    if (client.clientSecretHash) {
+      if (
+        !clientSecret ||
+        !timingSafeEqualHex(client.clientSecretHash, sha256Hex(clientSecret))
+      ) {
+        throw new OAuthError('invalid_client', 'Invalid client_secret.', 401);
+      }
+    }
+    return client;
+  }
+
+  private async mintTokenPair(input: {
+    familyId: string;
+    linkId: string;
+    clientId: string;
+    firebaseUid: string;
+    email: string;
+    displayName: string | null;
+    scopes: OAuthScope[];
+  }): Promise<TokenPairResponse> {
+    const now = Date.now();
+    const rawAccess = generateOpaqueToken('mpa');
+    const rawRefresh = generateOpaqueToken('mpr');
+
+    await this.store.saveAccessToken({
+      tokenId: crypto.randomUUID(),
+      tokenHash: sha256Hex(rawAccess),
+      familyId: input.familyId,
+      linkId: input.linkId,
+      clientId: input.clientId,
+      firebaseUid: input.firebaseUid,
+      email: input.email,
+      displayName: input.displayName,
+      scopes: input.scopes,
+      expiresAt: now + this.config.accessTokenTtlSeconds * 1000,
+      revoked: false,
+    });
+
+    await this.store.saveRefreshToken({
+      tokenId: crypto.randomUUID(),
+      tokenHash: sha256Hex(rawRefresh),
+      familyId: input.familyId,
+      linkId: input.linkId,
+      clientId: input.clientId,
+      firebaseUid: input.firebaseUid,
+      email: input.email,
+      displayName: input.displayName,
+      scopes: input.scopes,
+      expiresAt: now + this.config.refreshTokenTtlSeconds * 1000,
+      rotated: false,
+      revoked: false,
+    });
+
+    return {
+      access_token: rawAccess,
+      token_type: 'Bearer',
+      expires_in: this.config.accessTokenTtlSeconds,
+      refresh_token: rawRefresh,
+      scope: input.scopes.join(' '),
+    };
+  }
+
+  async exchangeAuthorizationCode(params: {
+    code: string;
+    client_id: string;
+    client_secret?: string;
+    redirect_uri: string;
+    code_verifier: string;
+  }): Promise<TokenPairResponse> {
+    await this.verifyClientCredentials(params.client_id, params.client_secret);
+
+    const record = await this.store.consumeAuthCode(params.code);
+    if (!record) {
+      throw new OAuthError('invalid_grant', 'Authorization code is invalid, used, or expired.');
+    }
+    if (record.clientId !== params.client_id) {
+      throw new OAuthError('invalid_grant', 'Authorization code was issued to a different client.');
+    }
+    if (record.redirectUri !== params.redirect_uri) {
+      throw new OAuthError('invalid_grant', 'redirect_uri does not match authorization request.');
+    }
+
+    const expectedChallenge = computePkceS256Challenge(params.code_verifier);
+    if (!timingSafeEqualHex(record.codeChallenge, expectedChallenge)) {
+      throw new OAuthError('invalid_grant', 'PKCE code_verifier verification failed.');
+    }
+
+    const now = Date.now();
+    const familyId = crypto.randomUUID();
+    const linkId = record.linkId ?? `lnk_${crypto.randomUUID()}`;
+
+    const accountLink: AccountLinkRecord = {
+      linkId,
+      familyId,
+      clientId: record.clientId,
+      firebaseUid: record.firebaseUid,
+      email: record.email,
+      displayName: record.displayName,
+      scopes: [...record.scopes],
+      createdAt: now,
+      updatedAt: now,
+      revoked: false,
+    };
+    await this.store.saveAccountLink(accountLink);
+
+    return this.mintTokenPair({
+      familyId,
+      linkId,
+      clientId: accountLink.clientId,
+      firebaseUid: accountLink.firebaseUid,
+      email: accountLink.email,
+      displayName: accountLink.displayName,
+      scopes: accountLink.scopes,
+    });
+  }
+
+  async rotateRefreshToken(params: {
+    refresh_token: string;
+    client_id: string;
+    client_secret?: string;
+  }): Promise<TokenPairResponse> {
+    await this.verifyClientCredentials(params.client_id, params.client_secret);
+
+    const existing = await this.store.getRefreshToken(params.refresh_token);
+    if (!existing) {
+      throw new OAuthError('invalid_grant', 'Invalid refresh token.');
+    }
+    if (existing.clientId !== params.client_id) {
+      throw new OAuthError('invalid_grant', 'Refresh token client mismatch.', 401);
+    }
+
+    // Reuse detection: if an already-rotated or revoked refresh token is presented,
+    // revoke the entire token family and account link immediately to neutralize replay attacks.
+    if (existing.rotated || existing.revoked) {
+      await this.store.revokeFamily(existing.familyId, 'refresh_token_reuse');
+      throw new OAuthError(
+        'invalid_grant',
+        'Refresh token reuse detected. Token family has been revoked.',
+        401,
+      );
+    }
+    if (existing.expiresAt <= Date.now()) {
+      await this.store.markRefreshTokenRevoked(existing.tokenHash);
+      throw new OAuthError('invalid_grant', 'Refresh token has expired.');
+    }
+
+    // Enforce durable server-side account link state on every refresh.
+    const link = await this.store.getAccountLink(existing.linkId);
+    if (!link || link.revoked || link.firebaseUid !== existing.firebaseUid) {
+      await this.store.revokeFamily(existing.familyId, 'account_link_revoked');
+      throw new OAuthError('invalid_grant', 'Connection has been revoked.', 401);
+    }
+
+    // Ensure the linked Firebase user still exists and is not disabled.
+    if (this.verifier) {
+      try {
+        const activeUser = await this.verifier.assertFirebaseUserActive(link.firebaseUid);
+        link.email = activeUser.email || link.email;
+        link.displayName = activeUser.displayName ?? link.displayName;
+      } catch (err) {
+        if (
+          err instanceof IdentityVerificationError &&
+          (err.code === 'user_not_found' || err.code === 'user_disabled')
+        ) {
+          await this.store.revokeAccountLink(link.linkId, err.code);
+          throw new OAuthError('invalid_grant', err.message, 401);
+        }
+        throw new OAuthError('server_error', 'Unable to verify linked MyPlan account status.', 500);
+      }
+    }
+
+    await this.store.markRefreshTokenRotated(existing.tokenHash);
+    link.updatedAt = Date.now();
+    await this.store.saveAccountLink(link);
+
+    return this.mintTokenPair({
+      familyId: link.familyId,
+      linkId: link.linkId,
+      clientId: link.clientId,
+      firebaseUid: link.firebaseUid,
+      email: link.email,
+      displayName: link.displayName,
+      scopes: link.scopes,
+    });
+  }
+
+  async revoke(rawToken: string): Promise<{ revoked: boolean }> {
+    return { revoked: await this.store.revokeToken(rawToken, 'rfc7009_revoke') };
+  }
+
+  async revokeAllForUser(firebaseUid: string): Promise<number> {
+    return this.store.revokeAllForUser(firebaseUid, 'user_revoke_all');
+  }
+
+  async validateAccessToken(rawToken: string): Promise<AuthenticatedUser | null> {
+    const record = await this.store.getAccessToken(rawToken);
+    if (!record) return null;
+
+    // Always resolve Firebase UID from the persisted, non-revoked server-side account link.
+    const link = await this.store.getAccountLink(record.linkId);
+    if (!link || link.revoked || link.firebaseUid !== record.firebaseUid) {
+      return null;
+    }
+
+    return {
+      firebaseUid: link.firebaseUid,
+      email: link.email,
+      displayName: link.displayName,
+      scopes: record.scopes,
+      clientId: record.clientId,
+      tokenId: record.tokenId,
+      familyId: record.familyId,
+      linkId: link.linkId,
+    };
+  }
+}

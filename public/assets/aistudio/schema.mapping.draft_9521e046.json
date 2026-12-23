@@ -1,0 +1,731 @@
+{
+  "configured": false,
+  "note": "Draft extracted automatically from uploaded Android files. Verify every collection path, owner UID field, timestamp format, and field name manually before updating myplan-mcp-server/src/firebase/schema.mapping.ts and setting MYPLAN_SCHEMA_VERIFIED=true.",
+  "firebaseProjectId": "gen-lang-client-0244131360",
+  "detectedRulePaths": [
+    "/databases/",
+    "/users/",
+    "/settings/",
+    "/dayMetrics/",
+    "/scheduleBlocks/",
+    "/upcomingActivities/",
+    "/goals/",
+    "/goalNodes/",
+    "/goalActivities/",
+    "/scheduledActivities/",
+    "/sleepRecords/"
+  ],
+  "detectedCollections": [
+    "users"
+  ],
+  "detectedIndexes": [],
+  "detectedRoomEntities": [
+    {
+      "className": "DailyMetricsEntity",
+      "tableName": "daily_metrics",
+      "primaryKeys": [
+        "ownerKey"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "Int"
+        },
+        {
+          "name": "calories",
+          "type": "Int"
+        },
+        {
+          "name": "proteinGrams",
+          "type": "Int"
+        },
+        {
+          "name": "waterLiters",
+          "type": "Float"
+        },
+        {
+          "name": "waterMaxLiters",
+          "type": "Float"
+        },
+        {
+          "name": "caffeineCount",
+          "type": "Int"
+        },
+        {
+          "name": "caffeineMax",
+          "type": "Int"
+        },
+        {
+          "name": "cigCount",
+          "type": "Int"
+        },
+        {
+          "name": "cigMax",
+          "type": "Int"
+        },
+        {
+          "name": "streakDays",
+          "type": "Int"
+        },
+        {
+          "name": "earnedUsd",
+          "type": "Double"
+        },
+        {
+          "name": "bedtimeMins",
+          "type": "Int"
+        },
+        {
+          "name": "locationName",
+          "type": "String"
+        },
+        {
+          "name": "activeQuickLogIdsCsv",
+          "type": "String"
+        },
+        {
+          "name": "habitCountsCsv",
+          "type": "String"
+        },
+        {
+          "name": "weeklyHolidaysCsv",
+          "type": "String"
+        },
+        {
+          "name": "streakDailyRequirement",
+          "type": "Int"
+        },
+        {
+          "name": "sleepTrackingStartMins",
+          "type": "Int"
+        },
+        {
+          "name": "sleepConfirmMins",
+          "type": "Int"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "DayMetricsEntity",
+      "tableName": "day_metrics",
+      "primaryKeys": [
+        "ownerKey",
+        "dateKey"
+      ],
+      "fields": [
+        {
+          "name": "dateKey",
+          "type": "String"
+        },
+        {
+          "name": "calories",
+          "type": "Int"
+        },
+        {
+          "name": "proteinGrams",
+          "type": "Int"
+        },
+        {
+          "name": "waterLiters",
+          "type": "Float"
+        },
+        {
+          "name": "waterMaxLiters",
+          "type": "Float"
+        },
+        {
+          "name": "caffeineCount",
+          "type": "Int"
+        },
+        {
+          "name": "caffeineMax",
+          "type": "Int"
+        },
+        {
+          "name": "cigCount",
+          "type": "Int"
+        },
+        {
+          "name": "cigMax",
+          "type": "Int"
+        },
+        {
+          "name": "activeQuickLogIdsCsv",
+          "type": "String"
+        },
+        {
+          "name": "habitCountsCsv",
+          "type": "String"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "ScheduleBlockEntity",
+      "tableName": "schedule_blocks",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "dateKey",
+          "type": "String"
+        },
+        {
+          "name": "periodName",
+          "type": "String"
+        },
+        {
+          "name": "startTime",
+          "type": "String"
+        },
+        {
+          "name": "endTime",
+          "type": "String"
+        },
+        {
+          "name": "label",
+          "type": "String"
+        },
+        {
+          "name": "fillHex",
+          "type": "Long"
+        },
+        {
+          "name": "iconKey",
+          "type": "String"
+        },
+        {
+          "name": "isCompleted",
+          "type": "Boolean"
+        },
+        {
+          "name": "sortOrder",
+          "type": "Int"
+        },
+        {
+          "name": "executionStatus",
+          "type": "String"
+        },
+        {
+          "name": "focusStartedAtMillis",
+          "type": "Long?"
+        },
+        {
+          "name": "focusElapsedMs",
+          "type": "Long"
+        },
+        {
+          "name": "isFocusPaused",
+          "type": "Boolean"
+        },
+        {
+          "name": "startPromptSent",
+          "type": "Boolean"
+        },
+        {
+          "name": "endPromptSent",
+          "type": "Boolean"
+        },
+        {
+          "name": "isManualFocus",
+          "type": "Boolean"
+        },
+        {
+          "name": "activityId",
+          "type": "String?"
+        },
+        {
+          "name": "goalId",
+          "type": "String?"
+        },
+        {
+          "name": "scheduledActivityId",
+          "type": "String?"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "UpcomingActivityEntity",
+      "tableName": "upcoming_activities",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "dateKey",
+          "type": "String"
+        },
+        {
+          "name": "title",
+          "type": "String"
+        },
+        {
+          "name": "durationLabel",
+          "type": "String"
+        },
+        {
+          "name": "progressFraction",
+          "type": "Float"
+        },
+        {
+          "name": "fillHex",
+          "type": "Long"
+        },
+        {
+          "name": "iconKey",
+          "type": "String"
+        },
+        {
+          "name": "isCompleted",
+          "type": "Boolean"
+        },
+        {
+          "name": "linkedBlockId",
+          "type": "String?"
+        },
+        {
+          "name": "sortOrder",
+          "type": "Int"
+        },
+        {
+          "name": "activityId",
+          "type": "String?"
+        },
+        {
+          "name": "goalId",
+          "type": "String?"
+        },
+        {
+          "name": "scheduledActivityId",
+          "type": "String?"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "GoalEntity",
+      "tableName": "goals",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "title",
+          "type": "String"
+        },
+        {
+          "name": "percent",
+          "type": "Int"
+        },
+        {
+          "name": "fillHex",
+          "type": "Long"
+        },
+        {
+          "name": "iconKey",
+          "type": "String"
+        },
+        {
+          "name": "sortOrder",
+          "type": "Int"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "GoalNodeEntity",
+      "tableName": "goal_nodes",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "title",
+          "type": "String"
+        },
+        {
+          "name": "parentGoalId",
+          "type": "String?"
+        },
+        {
+          "name": "level",
+          "type": "Int"
+        },
+        {
+          "name": "fillHex",
+          "type": "Long"
+        },
+        {
+          "name": "iconKey",
+          "type": "String"
+        },
+        {
+          "name": "sortOrder",
+          "type": "Int"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "GoalActivityEntity",
+      "tableName": "goal_activities",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "title",
+          "type": "String"
+        },
+        {
+          "name": "goalId",
+          "type": "String"
+        },
+        {
+          "name": "description",
+          "type": "String"
+        },
+        {
+          "name": "status",
+          "type": "String"
+        },
+        {
+          "name": "fillHex",
+          "type": "Long"
+        },
+        {
+          "name": "iconKey",
+          "type": "String"
+        },
+        {
+          "name": "defaultDurationMins",
+          "type": "Int"
+        },
+        {
+          "name": "isArchived",
+          "type": "Boolean"
+        },
+        {
+          "name": "sortOrder",
+          "type": "Int"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "ScheduledActivityEntity",
+      "tableName": "scheduled_activities",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "activityId",
+          "type": "String"
+        },
+        {
+          "name": "date",
+          "type": "String"
+        },
+        {
+          "name": "startTime",
+          "type": "String"
+        },
+        {
+          "name": "endTime",
+          "type": "String"
+        },
+        {
+          "name": "linkedBlockBaseId",
+          "type": "String?"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    },
+    {
+      "className": "GoalSeedStateEntity",
+      "tableName": "goal_seed_state",
+      "primaryKeys": [
+        "ownerKey"
+      ],
+      "fields": [
+        {
+          "name": "ownerKey",
+          "type": "String"
+        },
+        {
+          "name": "seededAtMillis",
+          "type": "Long"
+        }
+      ]
+    },
+    {
+      "className": "LegacyMigrationStateEntity",
+      "tableName": "legacy_migration_state",
+      "primaryKeys": [
+        "key"
+      ],
+      "fields": [
+        {
+          "name": "key",
+          "type": "String"
+        },
+        {
+          "name": "claimedByOwnerKey",
+          "type": "String?"
+        },
+        {
+          "name": "dismissedByOwnerKeysCsv",
+          "type": "String"
+        },
+        {
+          "name": "updatedAtMillis",
+          "type": "Long"
+        }
+      ]
+    },
+    {
+      "className": "LocalAccountEntity",
+      "tableName": "local_accounts",
+      "primaryKeys": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "username",
+          "type": "String"
+        },
+        {
+          "name": "usernameLower",
+          "type": "String"
+        },
+        {
+          "name": "passwordSaltBase64",
+          "type": "String"
+        },
+        {
+          "name": "passwordHashBase64",
+          "type": "String"
+        },
+        {
+          "name": "avatarUri",
+          "type": "String?"
+        },
+        {
+          "name": "linkedGoogleUid",
+          "type": "String?"
+        },
+        {
+          "name": "cloudMigrationPending",
+          "type": "Boolean"
+        },
+        {
+          "name": "cloudMigrationStarted",
+          "type": "Boolean"
+        },
+        {
+          "name": "createdAtMillis",
+          "type": "Long"
+        }
+      ]
+    },
+    {
+      "className": "AuthSessionEntity",
+      "tableName": "auth_session",
+      "primaryKeys": [
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "Int"
+        },
+        {
+          "name": "mode",
+          "type": "String"
+        },
+        {
+          "name": "activeLocalAccountId",
+          "type": "String?"
+        },
+        {
+          "name": "activeGoogleUid",
+          "type": "String?"
+        },
+        {
+          "name": "googleAvatarOverrideUri",
+          "type": "String?"
+        },
+        {
+          "name": "googleUsernameOverride",
+          "type": "String?"
+        }
+      ]
+    },
+    {
+      "className": "PendingSyncChangeEntity",
+      "tableName": "pending_sync_changes",
+      "primaryKeys": [
+        "ownerKey",
+        "entityType",
+        "entityId"
+      ],
+      "fields": [
+        {
+          "name": "ownerKey",
+          "type": "String"
+        },
+        {
+          "name": "entityType",
+          "type": "String"
+        },
+        {
+          "name": "entityId",
+          "type": "String"
+        },
+        {
+          "name": "operation",
+          "type": "String"
+        },
+        {
+          "name": "updatedAtMillis",
+          "type": "Long"
+        },
+        {
+          "name": "lastError",
+          "type": "String?"
+        }
+      ]
+    },
+    {
+      "className": "SleepRecordEntity",
+      "tableName": "sleep_records",
+      "primaryKeys": [
+        "ownerKey",
+        "id"
+      ],
+      "fields": [
+        {
+          "name": "id",
+          "type": "String"
+        },
+        {
+          "name": "dateKey",
+          "type": "String"
+        },
+        {
+          "name": "bedtimeEpochMs",
+          "type": "Long"
+        },
+        {
+          "name": "wakeEpochMs",
+          "type": "Long"
+        },
+        {
+          "name": "durationMinutes",
+          "type": "Int"
+        },
+        {
+          "name": "source",
+          "type": "String"
+        },
+        {
+          "name": "confidence",
+          "type": "String"
+        },
+        {
+          "name": "detectedAlarmEpochMs",
+          "type": "Long?"
+        },
+        {
+          "name": "isUserEdited",
+          "type": "Boolean"
+        },
+        {
+          "name": "updatedAtEpochMs",
+          "type": "Long"
+        },
+        {
+          "name": "ownerKey",
+          "type": "String"
+        }
+      ]
+    }
+  ],
+  "detectedSyncSignals": [
+    "Outbox reference",
+    "Soft-delete tombstone",
+    "Sync status flag",
+    "createdAt timestamp",
+    "updatedAt timestamp"
+  ],
+  "detectedAuthSignals": [
+    "Firebase UID reference",
+    "FirebaseAuth",
+    "GoogleAuthProvider",
+    "GoogleSignIn",
+    "currentUser access"
+  ],
+  "missingCategories": []
+}

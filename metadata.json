@@ -1,0 +1,6 @@
+{
+  "name": "MyPlan MCP Server Console",
+  "description": "Standalone remote MCP server architecture, schema audit workspace, OAuth 2.1 setup, and test suite for the MyPlan Android app.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
