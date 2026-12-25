@@ -4,9 +4,9 @@
   "version": "1.0.0",
   "description": "Manage your MyPlan schedules",
   "author": {
-    "name": "[LEGAL_ENTITY_NAME]",
-    "email": "[SUPPORT_CONTACT_EMAIL]",
-    "url": "https://myplan-mcp.example.com"
+    "name": "Pooya Zarei",
+    "email": "poorya2293@gmail.com",
+    "url": "https://myplan-mcp-server.sakooapps.ir"
   },
   "extensions": {
     "com.openai": {
@@ -14,13 +14,13 @@
         "displayName": "MyPlan",
         "shortDescription": "Manage your MyPlan schedules",
         "longDescription": "Connect ChatGPT to your existing MyPlan account to view goals, inspect daily and weekly schedules, check completion statistics, find free time, create or update activities, and plan your day with explicit Google-verified confirmation for deletions and schedule replacements.",
-        "developerName": "[LEGAL_ENTITY_NAME]",
+        "developerName": "Pooya Zarei",
         "category": "Productivity",
         "capabilities": ["Read", "Write"],
-        "websiteURL": "https://myplan-mcp.example.com",
-        "privacyPolicyURL": "https://myplan-mcp.example.com/privacy",
-        "termsOfServiceURL": "https://myplan-mcp.example.com/terms",
-        "supportURL": "https://myplan-mcp.example.com/support",
+        "websiteURL": "https://myplan-mcp-server.sakooapps.ir",
+        "privacyPolicyURL": "https://myplan-mcp-server.sakooapps.ir/privacy",
+        "termsOfServiceURL": "https://myplan-mcp-server.sakooapps.ir/terms",
+        "supportURL": "https://myplan-mcp-server.sakooapps.ir/support",
         "logo": "./assets/logo-light.png",
         "logoDark": "./assets/logo-dark.png",
         "composerIcon": "./assets/composer-light.png",

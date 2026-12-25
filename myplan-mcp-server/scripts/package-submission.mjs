@@ -52,8 +52,21 @@ const FORBIDDEN_CONTENT_PATTERNS = [
   { label: 'private key block', pattern: /BEGIN [A-Z ]*PRIVATE KEY/ },
   { label: 'Google API key pattern', pattern: /AIza[0-9A-Za-z_-]{20,}/ },
   { label: 'Google OAuth client secret pattern', pattern: /GOCSPX-[0-9A-Za-z_-]{10,}/ },
-  { label: 'developer personal email', pattern: /poorya2293@gmail\.com/i },
   { label: 'embedded client_secret field', pattern: /"client_secret"\s*:/i },
+];
+
+const PLACEHOLDER_TOKEN_PATTERN =
+  /\[(LEGAL_ENTITY_NAME|SUPPORT_CONTACT_EMAIL|PRIVACY_CONTACT_EMAIL|PRODUCTION_BASE_URL|EFFECTIVE_DATE|REGISTERED_ADDRESS|JURISDICTION|YOUR_[A-Z0-9_]+|INSERT[^\]]*|TODO[^\]]*|PLACEHOLDER[^\]]*)\]/gi;
+
+const PLACEHOLDER_URL_PATTERN =
+  /https?:\/\/[^\s"'<>]*(?:example\.(?:com|org|net)|\.example|\.invalid|\.test)\b/gi;
+
+const PLACEHOLDER_MARKER_WORD_PATTERN = /\b(TODO|PLACEHOLDER)\b/i;
+
+const REQUIRED_LEGAL_PAGES = [
+  { file: 'public/privacy.html', route: '/privacy', label: 'Privacy Policy' },
+  { file: 'public/terms.html', route: '/terms', label: 'Terms of Service' },
+  { file: 'public/support.html', route: '/support', label: 'Support' },
 ];
 
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -78,136 +91,321 @@ function crc32(buffer) {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-function validatePngIcon(relPath, buffer) {
+function validatePngIcon(relPath, buffer, errors) {
   if (buffer.length > 5 * 1024 * 1024) {
-    throw new Error(`Icon ${relPath} exceeds 5 MiB limit (${buffer.length} bytes).`);
+    errors.push(`Icon ${relPath} exceeds 5 MiB limit (${buffer.length} bytes).`);
+    return;
   }
   if (buffer.length < 33 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
-    throw new Error(`Icon ${relPath} is not a valid PNG file.`);
+    errors.push(`Icon ${relPath} is not a valid PNG file.`);
+    return;
   }
   const chunkType = buffer.subarray(12, 16).toString('ascii');
   if (chunkType !== 'IHDR') {
-    throw new Error(`Icon ${relPath} is missing PNG IHDR header.`);
+    errors.push(`Icon ${relPath} is missing PNG IHDR header.`);
+    return;
   }
   const width = buffer.readUInt32BE(16);
   const height = buffer.readUInt32BE(20);
   const bitDepth = buffer[24];
   const colorType = buffer[25];
   if (width !== height || width < 48) {
-    throw new Error(`Icon ${relPath} must be square and at least 48x48 (got ${width}x${height}).`);
+    errors.push(`Icon ${relPath} must be square and at least 48x48 (got ${width}x${height}).`);
   }
   if (bitDepth !== 8 || colorType !== 6) {
-    throw new Error(
+    errors.push(
       `Icon ${relPath} must use 8-bit RGBA transparency (bitDepth=${bitDepth}, colorType=${colorType}).`,
     );
   }
 }
 
-function validateHttpsUrl(label, value) {
+function isPlaceholderHostname(hostname) {
+  const host = hostname.toLowerCase();
+  return (
+    host === 'example.com' ||
+    host.endsWith('.example.com') ||
+    host === 'example.org' ||
+    host.endsWith('.example.org') ||
+    host === 'example.net' ||
+    host.endsWith('.example.net') ||
+    host.endsWith('.example') ||
+    host.endsWith('.invalid') ||
+    host.endsWith('.test') ||
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host === '[::1]'
+  );
+}
+
+function parseCleanHttpsUrl(label, value, errors) {
   let parsed;
   try {
     parsed = new URL(String(value));
   } catch {
-    throw new Error(`Invalid URL for ${label}.`);
+    errors.push(`Invalid URL for ${label}: ${String(value)}`);
+    return null;
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw new Error(`${label} must be a clean HTTPS URL with no credentials, query, or fragment.`);
+    errors.push(`${label} must be a clean HTTPS URL with no credentials, query, or fragment.`);
+    return null;
+  }
+  if (isPlaceholderHostname(parsed.hostname)) {
+    errors.push(`${label} must not use a placeholder or loopback domain (${parsed.hostname}).`);
+    return null;
+  }
+  return parsed;
+}
+
+function scanTextForPlaceholders(relPath, text, errors) {
+  const tokenMatches = text.match(PLACEHOLDER_TOKEN_PATTERN);
+  if (tokenMatches) {
+    const unique = Array.from(new Set(tokenMatches));
+    errors.push(`${relPath} contains unresolved placeholder(s): ${unique.join(', ')}.`);
+  }
+  const urlMatches = text.match(PLACEHOLDER_URL_PATTERN);
+  if (urlMatches) {
+    const unique = Array.from(new Set(urlMatches));
+    errors.push(`${relPath} contains placeholder URL(s): ${unique.join(', ')}.`);
+  }
+  if (relPath.endsWith('.html') && PLACEHOLDER_MARKER_WORD_PATTERN.test(text)) {
+    errors.push(`${relPath} contains a TODO or PLACEHOLDER marker.`);
   }
 }
 
-function validateManifests(byPath) {
-  const mcp = JSON.parse(byPath.get('mcp.json').toString('utf8'));
-  if (mcp.$schema !== 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json') {
-    throw new Error('mcp.json must reference Agent Plugins 1.0.0 mcp.schema.json.');
-  }
-  const myplanServer = mcp.mcpServers?.myplan;
-  if (!myplanServer || myplanServer.type !== 'streamable-http') {
-    throw new Error('mcp.json mcpServers.myplan must declare type "streamable-http".');
-  }
-  validateHttpsUrl('mcp.json url', myplanServer.url);
-  if (!String(myplanServer.url).endsWith('/mcp')) {
-    throw new Error('mcp.json mcpServers.myplan.url must end with /mcp.');
-  }
-  const auth = myplanServer.extensions?.['com.openai']?.auth;
-  if (!auth || auth.type !== 'oauth') {
-    throw new Error('mcp.json must configure extensions.com.openai.auth.type = "oauth".');
-  }
-  validateHttpsUrl('auth.authorizationUrl', auth.authorizationUrl);
-  validateHttpsUrl('auth.tokenUrl', auth.tokenUrl);
-  validateHttpsUrl('auth.registrationUrl', auth.registrationUrl);
-  validateHttpsUrl('auth.resource', auth.resource);
-  if (auth.client?.mode !== 'dcr') {
-    throw new Error('mcp.json auth.client.mode must match server DCR implementation ("dcr").');
-  }
-  if ('clientSecret' in (auth.client ?? {}) || 'client_secret' in (auth.client ?? {})) {
-    throw new Error('mcp.json must never include a client secret.');
+export function validateSubmissionEntries(byPath) {
+  const errors = [];
+  const warnings = [];
+
+  for (const relPath of ['mcp.json', 'plugin.json', ...REQUIRED_LEGAL_PAGES.map((p) => p.file)]) {
+    if (!byPath.has(relPath)) {
+      errors.push(`Required submission file is missing: ${relPath}`);
+    }
   }
 
-  const plugin = JSON.parse(byPath.get('plugin.json').toString('utf8'));
-  if (plugin.$schema !== 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json') {
-    throw new Error('plugin.json must reference Agent Plugins 1.0.0 plugin.schema.json.');
-  }
-  if ('extensions.com.openai' in plugin) {
-    throw new Error('plugin.json must nest extensions["com.openai"] instead of using a dotted root key.');
-  }
-  const openaiExt = plugin.extensions?.['com.openai'];
-  const iface = openaiExt?.interface;
-  if (!iface) {
-    throw new Error('plugin.json is missing extensions.com.openai.interface.');
-  }
-  if (!iface.displayName || iface.displayName.length > 30) {
-    throw new Error('plugin.json interface.displayName must be 1..30 characters.');
-  }
-  if (!iface.shortDescription || iface.shortDescription.length > 30) {
-    throw new Error('plugin.json interface.shortDescription must be 1..30 characters.');
-  }
-  for (const field of ['websiteURL', 'privacyPolicyURL', 'termsOfServiceURL', 'supportURL']) {
-    validateHttpsUrl(`plugin.json interface.${field}`, iface[field]);
-  }
-  const referencedIcons = new Set();
-  for (const iconField of ['logo', 'logoDark', 'composerIcon', 'composerIconDark']) {
-    const ref = iface[iconField];
-    if (typeof ref !== 'string' || !ref.startsWith('./')) {
-      throw new Error(`plugin.json interface.${iconField} must be a relative ./ path.`);
+  for (const [relPath, content] of byPath.entries()) {
+    for (const rule of FORBIDDEN_PATH_PATTERNS) {
+      if (rule.test(relPath)) {
+        errors.push(`Refusing to package forbidden file path: ${relPath}`);
+      }
     }
-    const normalized = ref.slice(2);
-    if (!byPath.has(normalized)) {
-      throw new Error(`plugin.json references missing packaged asset: ${ref}`);
-    }
-    if (referencedIcons.has(normalized)) {
-      throw new Error(`plugin.json interface.${iconField} must point to a distinct icon file (${ref} is reused).`);
-    }
-    referencedIcons.add(normalized);
-  }
-  const review = openaiExt?.review;
-  if ('negative_test_cases' in (review ?? {})) {
-    throw new Error('plugin.json review must use test_cases.negative instead of legacy review.negative_test_cases.');
-  }
-  const positive = review?.test_cases?.positive;
-  const negative = review?.test_cases?.negative;
-  if (!Array.isArray(positive) || positive.length !== 5) {
-    throw new Error('plugin.json review.test_cases.positive must contain exactly 5 positive test cases.');
-  }
-  for (const tc of positive) {
-    if (!tc?.user_prompt || !tc?.tools_triggered || !tc?.expected_output) {
-      throw new Error('Each positive test case must include user_prompt, tools_triggered, and expected_output.');
+    if (relPath.endsWith('.png')) {
+      validatePngIcon(relPath, content, errors);
+    } else {
+      const text = content.toString('utf8');
+      for (const check of FORBIDDEN_CONTENT_PATTERNS) {
+        if (check.pattern.test(text)) {
+          errors.push(`Refusing to package ${relPath}: detected ${check.label}.`);
+        }
+      }
+      scanTextForPlaceholders(relPath, text, errors);
     }
   }
-  if (!Array.isArray(negative) || negative.length !== 3) {
-    throw new Error('plugin.json review.test_cases.negative must contain exactly 3 negative test cases.');
-  }
-  for (const tc of negative) {
-    if (!tc?.description || !tc?.user_prompt || !tc?.expected_output) {
-      throw new Error('Each negative test case must include description, user_prompt, and expected_output.');
+
+  let mcpOrigin = null;
+  if (byPath.has('mcp.json')) {
+    let mcp;
+    try {
+      mcp = JSON.parse(byPath.get('mcp.json').toString('utf8'));
+    } catch {
+      errors.push('mcp.json is not valid JSON.');
+    }
+
+    if (mcp) {
+      if (mcp.$schema !== 'https://agent-plugins.org/schemas/1.0.0/mcp.schema.json') {
+        errors.push('mcp.json must reference Agent Plugins 1.0.0 mcp.schema.json.');
+      }
+      const myplanServer = mcp.mcpServers?.myplan;
+      if (!myplanServer || myplanServer.type !== 'streamable-http') {
+        errors.push('mcp.json mcpServers.myplan must declare type "streamable-http".');
+      } else {
+        const mcpUrl = parseCleanHttpsUrl('mcp.json url', myplanServer.url, errors);
+        if (mcpUrl) {
+          mcpOrigin = mcpUrl.origin;
+          if (mcpUrl.pathname !== '/mcp') {
+            errors.push(`mcp.json mcpServers.myplan.url must have path "/mcp" (got "${mcpUrl.pathname}").`);
+          }
+        }
+        const auth = myplanServer.extensions?.['com.openai']?.auth;
+        if (!auth || auth.type !== 'mixed') {
+          errors.push('mcp.json must configure extensions.com.openai.auth.type = "mixed".');
+        } else {
+          const expectedEndpoints = [
+            { field: 'authorizationUrl', path: '/oauth/authorize' },
+            { field: 'tokenUrl', path: '/oauth/token' },
+            { field: 'registrationUrl', path: '/oauth/register' },
+            { field: 'resource', path: '/mcp' },
+          ];
+          for (const spec of expectedEndpoints) {
+            const parsed = parseCleanHttpsUrl(`mcp.json auth.${spec.field}`, auth[spec.field], errors);
+            if (parsed) {
+              if (parsed.pathname !== spec.path) {
+                errors.push(
+                  `mcp.json auth.${spec.field} must use path "${spec.path}" (got "${parsed.pathname}").`,
+                );
+              }
+              if (mcpOrigin && parsed.origin !== mcpOrigin) {
+                errors.push(
+                  `mcp.json auth.${spec.field} origin (${parsed.origin}) does not match mcp.json url origin (${mcpOrigin}).`,
+                );
+              }
+            }
+          }
+          if (auth.resource && myplanServer.url && auth.resource !== myplanServer.url) {
+            errors.push('mcp.json auth.resource must exactly match mcpServers.myplan.url.');
+          }
+          if (auth.client?.mode !== 'dcr') {
+            errors.push('mcp.json auth.client.mode must match server DCR implementation ("dcr").');
+          }
+          if ('clientSecret' in (auth.client ?? {}) || 'client_secret' in (auth.client ?? {})) {
+            errors.push('mcp.json must never include a client secret.');
+          }
+        }
+      }
     }
   }
-  if (review?.demo_recording_url !== undefined) {
-    validateHttpsUrl('plugin.json review.demo_recording_url', review.demo_recording_url);
-    const demoHost = new URL(review.demo_recording_url).hostname.toLowerCase();
-    if (demoHost === 'example.com' || demoHost.endsWith('.example.com')) {
-      throw new Error('plugin.json review.demo_recording_url must not use a placeholder example.com URL.');
+
+  if (byPath.has('plugin.json')) {
+    let plugin;
+    try {
+      plugin = JSON.parse(byPath.get('plugin.json').toString('utf8'));
+    } catch {
+      errors.push('plugin.json is not valid JSON.');
+    }
+
+    if (plugin) {
+      if (plugin.$schema !== 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json') {
+        errors.push('plugin.json must reference Agent Plugins 1.0.0 plugin.schema.json.');
+      }
+      if ('extensions.com.openai' in plugin) {
+        errors.push('plugin.json must nest extensions["com.openai"] instead of using a dotted root key.');
+      }
+      if (!plugin.author?.name || !plugin.author?.email) {
+        errors.push('plugin.json author.name and author.email are required.');
+      } else if (
+        PLACEHOLDER_MARKER_WORD_PATTERN.test(plugin.author.name) ||
+        PLACEHOLDER_MARKER_WORD_PATTERN.test(plugin.author.email)
+      ) {
+        errors.push('plugin.json author fields must not contain TODO or PLACEHOLDER markers.');
+      }
+      if (plugin.author?.url) {
+        const authorUrl = parseCleanHttpsUrl('plugin.json author.url', plugin.author.url, errors);
+        if (authorUrl && mcpOrigin && authorUrl.origin !== mcpOrigin) {
+          errors.push(
+            `plugin.json author.url origin (${authorUrl.origin}) does not match mcp.json origin (${mcpOrigin}).`,
+          );
+        }
+      }
+
+      const openaiExt = plugin.extensions?.['com.openai'];
+      const iface = openaiExt?.interface;
+      if (!iface) {
+        errors.push('plugin.json is missing extensions.com.openai.interface.');
+      } else {
+        if (!iface.displayName || iface.displayName.length > 30) {
+          errors.push('plugin.json interface.displayName must be 1..30 characters.');
+        }
+        if (!iface.shortDescription || iface.shortDescription.length > 30) {
+          errors.push('plugin.json interface.shortDescription must be 1..30 characters.');
+        }
+        if (!iface.developerName || PLACEHOLDER_MARKER_WORD_PATTERN.test(iface.developerName)) {
+          errors.push('plugin.json interface.developerName must be populated without placeholders.');
+        }
+        const expectedPluginUrls = [
+          { field: 'websiteURL', path: '/' },
+          { field: 'privacyPolicyURL', path: '/privacy' },
+          { field: 'termsOfServiceURL', path: '/terms' },
+          { field: 'supportURL', path: '/support' },
+        ];
+        for (const spec of expectedPluginUrls) {
+          const parsed = parseCleanHttpsUrl(`plugin.json interface.${spec.field}`, iface[spec.field], errors);
+          if (parsed) {
+            if (mcpOrigin && parsed.origin !== mcpOrigin) {
+              errors.push(
+                `plugin.json interface.${spec.field} origin (${parsed.origin}) does not match mcp.json origin (${mcpOrigin}).`,
+              );
+            }
+            if (parsed.pathname !== spec.path) {
+              errors.push(
+                `plugin.json interface.${spec.field} must use path "${spec.path}" (got "${parsed.pathname}").`,
+              );
+            }
+          }
+        }
+        const referencedIcons = new Set();
+        for (const iconField of ['logo', 'logoDark', 'composerIcon', 'composerIconDark']) {
+          const ref = iface[iconField];
+          if (typeof ref !== 'string' || !ref.startsWith('./')) {
+            errors.push(`plugin.json interface.${iconField} must be a relative ./ path.`);
+            continue;
+          }
+          const normalized = ref.slice(2);
+          if (!byPath.has(normalized)) {
+            errors.push(`plugin.json references missing packaged asset: ${ref}`);
+          }
+          if (referencedIcons.has(normalized)) {
+            errors.push(`plugin.json interface.${iconField} must point to a distinct icon file (${ref} is reused).`);
+          }
+          referencedIcons.add(normalized);
+        }
+      }
+
+      const review = openaiExt?.review;
+      if ('negative_test_cases' in (review ?? {})) {
+        errors.push('plugin.json review must use test_cases.negative instead of legacy review.negative_test_cases.');
+      }
+      const positive = review?.test_cases?.positive;
+      const negative = review?.test_cases?.negative;
+      if (!Array.isArray(positive) || positive.length !== 5) {
+        errors.push('plugin.json review.test_cases.positive must contain exactly 5 positive test cases.');
+      } else {
+        for (const tc of positive) {
+          if (!tc?.user_prompt || !tc?.tools_triggered || !tc?.expected_output) {
+            errors.push('Each positive test case must include user_prompt, tools_triggered, and expected_output.');
+          }
+        }
+      }
+      if (!Array.isArray(negative) || negative.length !== 3) {
+        errors.push('plugin.json review.test_cases.negative must contain exactly 3 negative test cases.');
+      } else {
+        for (const tc of negative) {
+          if (!tc?.description || !tc?.user_prompt || !tc?.expected_output) {
+            errors.push('Each negative test case must include description, user_prompt, and expected_output.');
+          }
+        }
+      }
+      if (review?.demo_recording_url !== undefined) {
+        parseCleanHttpsUrl('plugin.json review.demo_recording_url', review.demo_recording_url, errors);
+      }
     }
   }
+
+  for (const page of REQUIRED_LEGAL_PAGES) {
+    if (!byPath.has(page.file)) continue;
+    const html = byPath.get(page.file).toString('utf8');
+    if (html.trim().length < 200 || !/<html\b/i.test(html) || !/<title\b/i.test(html)) {
+      errors.push(`${page.file} (${page.label}) appears empty or incomplete.`);
+    }
+    if (mcpOrigin && !html.includes(mcpOrigin)) {
+      errors.push(`${page.file} (${page.label}) does not reference the production origin ${mcpOrigin}.`);
+    }
+    if (/postal address:\s*(?:<\/strong>\s*)?not published/i.test(html)) {
+      warnings.push(
+        `${page.file}: Legal review required — no postal/mailing address is published (confirm whether applicable law or platform policy requires one for an individual developer).`,
+      );
+    }
+    if (/has not yet been\s+reviewed by qualified legal counsel|have <strong>not<\/strong>\s+been reviewed or approved by a lawyer/i.test(html)) {
+      warnings.push(
+        `${page.file}: Legal review required — document explicitly states it has not yet been reviewed by qualified legal counsel.`,
+      );
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Submission package validation failed (${errors.length} issue(s)):\n- ${errors.join('\n- ')}`);
+  }
+
+  return { warnings };
 }
 
 /**
@@ -280,38 +478,29 @@ function buildZip(entries) {
 function validateAndLoadEntries() {
   const entries = [];
   const byPath = new Map();
+  const missing = [];
 
   for (const relPath of SUBMISSION_ALLOWLIST) {
-    for (const rule of FORBIDDEN_PATH_PATTERNS) {
-      if (rule.test(relPath)) {
-        throw new Error(`Refusing to package forbidden file path: ${relPath}`);
-      }
-    }
     const absPath = path.join(PROJECT_ROOT, relPath);
     if (!fs.existsSync(absPath)) {
-      throw new Error(`Required submission artifact is missing: ${relPath}`);
+      missing.push(relPath);
+      continue;
     }
     const content = fs.readFileSync(absPath);
-    if (relPath.endsWith('.png')) {
-      validatePngIcon(relPath, content);
-    } else {
-      const text = content.toString('utf8');
-      for (const check of FORBIDDEN_CONTENT_PATTERNS) {
-        if (check.pattern.test(text)) {
-          throw new Error(`Refusing to package ${relPath}: detected ${check.label}.`);
-        }
-      }
-    }
     entries.push({ archivePath: relPath, content });
     byPath.set(relPath, content);
   }
 
-  validateManifests(byPath);
-  return entries;
+  if (missing.length > 0) {
+    throw new Error(`Required submission artifact(s) missing:\n- ${missing.join('\n- ')}`);
+  }
+
+  const { warnings } = validateSubmissionEntries(byPath);
+  return { entries, warnings };
 }
 
 export function createSubmissionPackage() {
-  const entries = validateAndLoadEntries();
+  const { entries, warnings } = validateAndLoadEntries();
   fs.mkdirSync(OUTPUT_DIR, { recursive: true });
   const zipBuffer = buildZip(entries);
   fs.writeFileSync(OUTPUT_ZIP, zipBuffer);
@@ -319,6 +508,7 @@ export function createSubmissionPackage() {
     outputPath: OUTPUT_ZIP,
     sizeBytes: zipBuffer.length,
     files: entries.map((e) => ({ path: e.archivePath, bytes: e.content.length })),
+    warnings,
   };
 }
 
@@ -329,5 +519,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   );
   for (const file of result.files) {
     console.log(`  - ${file.path} (${file.bytes} bytes)`);
+  }
+  if (result.warnings.length > 0) {
+    console.log('Legal review warnings:');
+    for (const warning of result.warnings) {
+      console.log(`  [LEGAL REVIEW] ${warning}`);
+    }
   }
 }

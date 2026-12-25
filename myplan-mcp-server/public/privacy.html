@@ -105,23 +105,24 @@
       <div class="brand">MyPlan MCP</div>
       <h1>Privacy Policy</h1>
       <p class="meta">
-        Operator: <strong>[LEGAL_ENTITY_NAME]</strong> &middot;
-        Effective date: <strong>[EFFECTIVE_DATE]</strong> &middot;
-        Service URL: <strong>[PRODUCTION_BASE_URL]</strong>
+        Publisher: <strong>Pooya Zarei</strong> (individual developer) &middot;
+        Effective date: <strong>December 25, 2026</strong> &middot;
+        Service URL: <strong>https://myplan-mcp-server.sakooapps.ir</strong>
       </p>
 
       <div class="notice">
-        <strong>Pre-Launch Draft Notice:</strong> This policy template is grounded in the current
-        MyPlan MCP server data flows and must be completed with verified legal details and reviewed
-        before public release. Replace all bracketed placeholders prior to publication.
+        <strong>Legal Review Notice:</strong> This Privacy Policy accurately describes the current
+        MyPlan MCP server data flows and configuration as of December 25, 2026. It has not yet been
+        reviewed by qualified legal counsel; legal obligations, cross-border data-transfer rules,
+        and whether a mailing address must be published should be reviewed before public launch.
       </div>
 
       <h2>1. Overview</h2>
       <p>
-        This Privacy Policy explains how <strong>[LEGAL_ENTITY_NAME]</strong> ("we", "us") processes
-        personal data when you connect an AI assistant (such as ChatGPT) to your existing MyPlan
-        account through the MyPlan remote Model Context Protocol (MCP) server hosted at
-        <code>[PRODUCTION_BASE_URL]</code>.
+        This Privacy Policy explains how <strong>Pooya Zarei</strong>, an individual developer
+        ("we", "us"), processes personal data when you connect an AI assistant (such as ChatGPT) to
+        your existing MyPlan account through the MyPlan remote Model Context Protocol (MCP) server
+        hosted at <code>https://myplan-mcp-server.sakooapps.ir</code>.
       </p>
       <p>
         This connector works only with an existing, active MyPlan account. Signing in through this
@@ -129,12 +130,12 @@
       </p>
 
       <h2>2. Data We Process</h2>
-      <p>We process only the minimum data needed to authenticate your account and execute the planning tools you request:</p>
+      <p>The server processes the data needed to authenticate your account and execute the planning tools you request:</p>
       <ul>
         <li>
           <strong>Account &amp; identity verification data:</strong> Your verified Google email
-          address, Google account identifier, and the matching existing MyPlan user identifier,
-          display name, and authentication provider metadata.
+          address, email verification status, matching existing MyPlan Firebase user identifier
+          (used strictly server-side), display name, and account status metadata.
         </li>
         <li>
           <strong>Planning &amp; schedule data:</strong> Your MyPlan goals, scheduled activities,
@@ -149,10 +150,9 @@
         <li>
           <strong>Security &amp; connection records:</strong> OAuth 2.1 client registration metadata,
           SHA-256-hashed access tokens, refresh tokens, authorization codes, and account-link
-          records scoped to your verified user account. When requested via the OpenID Connect
+          records bound to your verified user account. When requested via the OpenID Connect
           UserInfo endpoint (<code>openid</code> and <code>email</code> scopes), the server returns
-          a derived opaque subject identifier along with your email address and verification status
-          rather than exposing internal account identifiers.
+          a derived opaque subject identifier rather than exposing your internal Firebase UID.
         </li>
         <li>
           <strong>Confirmation records:</strong> Short-lived, single-use approval records and
@@ -161,53 +161,60 @@
         </li>
         <li>
           <strong>Operational safeguards:</strong> Short-term hashed request rate-limit counters
-          and temporary duplicate-request (idempotency) records used to prevent abuse and accidental
-          double writes.
+          and temporary duplicate-request (idempotency) records used to limit abuse and prevent
+          accidental duplicate writes.
         </li>
       </ul>
       <p>
-        The MyPlan MCP server does <strong>not</strong> request or store payment card details,
-        government identification numbers, health records, or your full ChatGPT conversation
-        history.
+        The MyPlan MCP tools do <strong>not</strong> request payment card details, government
+        identification numbers, sleep logs, or your full ChatGPT conversation history.
       </p>
 
       <h2>3. How We Use Data</h2>
       <ul>
         <li>Authenticate you via Google Sign-In and match you to your existing MyPlan account.</li>
-        <li>Enforce strict per-user isolation so you can access and update only your own data.</li>
+        <li>Enforce per-user isolation using your verified account identity rather than caller-supplied IDs or emails.</li>
         <li>Execute read and write planning requests initiated by you through your connected client.</li>
         <li>Require explicit Google-verified browser confirmation before permanent deletions or schedule replacements.</li>
-        <li>Protect the service against abuse, replay attacks, CSRF, and duplicate write requests.</li>
+        <li>Protect the service against abuse, token replay, CSRF, and duplicate write requests.</li>
       </ul>
 
       <h2>4. Third-Party Services &amp; Data Sharing</h2>
       <p>We do not sell your personal data. Data is processed only by the services required to operate this connector:</p>
       <ul>
         <li>
-          <strong>Google (Google Sign-In, Firebase Authentication, Cloud Firestore, and cloud hosting infrastructure):</strong>
-          Used to verify Google identities, look up existing MyPlan accounts, store application and
-          connection records, and host the server.
+          <strong>Google (Google Sign-In, Firebase Authentication, and Cloud Firestore):</strong>
+          Used to verify Google identities, look up existing MyPlan accounts, and store application
+          and connector operational records.
+        </li>
+        <li>
+          <strong>Hosting infrastructure:</strong> The MCP server runs on managed HTTPS hosting
+          configured for <code>https://myplan-mcp-server.sakooapps.ir</code>, which processes
+          network requests required to serve the API and web pages.
         </li>
         <li>
           <strong>OpenAI / ChatGPT (or another MCP client you authorize):</strong>
-          When you invoke a tool, the requested MyPlan planning output is returned over HTTPS to the
-          connected client you authorized, where it is governed by that client provider's own privacy
-          policy and settings.
+          When you invoke a tool, the requested MyPlan planning output is returned to the connected
+          client you authorized, where it is governed by that client provider's own privacy policy
+          and settings.
         </li>
       </ul>
 
-      <h2>5. Data Retention</h2>
+      <h2>5. Data Retention &amp; Cleanup</h2>
       <p>
         MyPlan application data (profile, goals, and activities) remains in your existing MyPlan
         account until you modify or delete it. Connector-specific operational records use the
-        following default retention windows (configurable by the server operator) and are subject
-        to periodic automated cleanup:
+        default expiry lifetimes below (configurable via server environment variables). While the
+        server process is running, it performs best-effort periodic cleanup every 5 minutes to
+        remove expired operational records. Exact deletion timing across cloud-provider logs or
+        backups depends on the hosting and database providers' own retention policies, and no
+        instantaneous erasure guarantee across backups is claimed.
       </p>
       <table>
         <thead>
           <tr>
             <th>Record Type</th>
-            <th>Default Retention</th>
+            <th>Default Lifetime</th>
           </tr>
         </thead>
         <tbody>
@@ -237,46 +244,52 @@
           </tr>
           <tr>
             <td>Saved IANA timezone preference</td>
-            <td>Stored until updated or deleted</td>
+            <td>Stored until updated or manually deleted</td>
           </tr>
         </tbody>
       </table>
 
-      <h2>6. Security Measures</h2>
+      <h2>6. Technical Security Controls</h2>
+      <p>
+        The server implements the following technical safeguards in its codebase. No software
+        system can guarantee absolute security, and no independent security certification or
+        formal compliance audit is claimed here.
+      </p>
       <ul>
-        <li>All production traffic uses HTTPS with strict CORS allowlists and Content Security Policy headers.</li>
-        <li>OAuth 2.1 uses PKCE (<code>S256</code>) and resource binding to this server's MCP endpoint.</li>
-        <li>Access tokens, refresh tokens, authorization codes, and confirmation tokens are hashed with SHA-256 before storage.</li>
-        <li>Browser cookies used during sign-in and confirmation review are restricted to <code>HttpOnly</code> and path-scoped routes.</li>
-        <li>No tracking scripts, advertising beacons, or third-party analytics scripts are embedded on MyPlan sign-in, confirmation, or policy pages.</li>
+        <li>Production configuration enforces <code>https://</code> base URLs, explicit CORS origin allowlists (wildcards disallowed), and Content Security Policy headers on sign-in, confirmation, and policy pages.</li>
+        <li>OAuth 2.1 requires PKCE (<code>S256</code>) and binds authorization codes and tokens to <code>https://myplan-mcp-server.sakooapps.ir/mcp</code>.</li>
+        <li>Access tokens, refresh tokens, authorization codes, and confirmation tokens are hashed with SHA-256 before storage in Firestore.</li>
+        <li>Browser cookies used during Google Sign-In and confirmation review are marked <code>HttpOnly</code> and scoped to their dedicated paths.</li>
+        <li>These policy, support, sign-in, and confirmation pages do not include third-party tracking scripts, advertising beacons, or analytics scripts.</li>
+        <li>Transport- and storage-layer encryption characteristics depend on the deployed TLS termination and Google Cloud / Firebase infrastructure settings.</li>
       </ul>
 
-      <h2>7. Your Choices &amp; Disconnecting</h2>
+      <h2>7. Your Choices, Disconnecting &amp; Data Requests</h2>
       <p>
         You can disconnect the MyPlan connector at any time from your ChatGPT app settings, or
-        request revocation of active sessions via the server's revocation endpoints
-        (<code>/oauth/revoke</code> and <code>/oauth/revoke-all</code>). You may also request
-        access, correction, or deletion of your MyPlan data by contacting us below.
+        revoke active tokens using the server's revocation endpoints
+        (<code>/oauth/revoke</code> and <code>/oauth/revoke-all</code>). To request access,
+        correction, or deletion of your MyPlan data, contact us by email below.
       </p>
       <p>
-        Note that deleting an individual scheduled activity via the connector requires your explicit
-        browser confirmation and permanently removes that scheduled entry while preserving goal
-        templates.
+        Deleting an individual scheduled activity via the connector requires your explicit browser
+        confirmation and removes that scheduled entry while preserving goal templates.
       </p>
 
       <h2>8. Governing Law &amp; Changes</h2>
       <p>
-        This policy is maintained under the laws of <strong>[JURISDICTION]</strong>. If we make
-        material changes to this policy, we will update the effective date above and publish the
-        revised version at this URL.
+        This policy is prepared under the laws of <strong>Iran</strong>. Legal applicability of
+        foreign privacy frameworks (such as GDPR, CCPA, or other regional laws) depends on where
+        users reside and requires qualified legal review. When material changes are made, we will
+        update the effective date above and publish the revised version at this URL.
       </p>
 
       <h2>9. Contact Information</h2>
       <p>
-        Operator: <strong>[LEGAL_ENTITY_NAME]</strong><br />
-        Registered address: <strong>[REGISTERED_ADDRESS]</strong><br />
-        Privacy contact: <strong>[PRIVACY_CONTACT_EMAIL]</strong><br />
-        General support: <strong>[SUPPORT_CONTACT_EMAIL]</strong>
+        Publisher: <strong>Pooya Zarei</strong> (individual developer)<br />
+        Jurisdiction: <strong>Iran</strong><br />
+        Support &amp; privacy email: <a href="mailto:poorya2293@gmail.com">poorya2293@gmail.com</a><br />
+        Postal address: Not published (individual developer; email is the public contact method — pending legal review if a mailing address is required).
       </p>
 
       <nav aria-label="Legal and support navigation">

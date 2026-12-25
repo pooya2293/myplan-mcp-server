@@ -211,7 +211,7 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('serves OAuth 2.1 and path-scoped protected resource metadata and rejects unauthenticated /mcp requests', async () => {
+  it('serves OAuth 2.1 metadata, allows unauthenticated initialize and tools/list discovery, and protects GET/DELETE /mcp', async () => {
     const asMeta = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
     assert.equal(asMeta.status, 200);
     const asJson = (await asMeta.json()) as { code_challenge_methods_supported: string[] };
@@ -227,11 +227,43 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
     const prScopedJson = (await prMetaScoped.json()) as { resource: string };
     assert.equal(prScopedJson.resource, 'https://mcp.example.test/mcp');
 
-    const unauth = await mcpRpc('tools/list', {});
-    assert.equal(unauth.status, 401);
-    const wwwAuth = unauth.headers.get('www-authenticate') ?? '';
-    assert.ok(wwwAuth.includes('Bearer'));
-    assert.ok(wwwAuth.includes('/.well-known/oauth-protected-resource/mcp'));
+    // Mixed-auth discovery: initialize succeeds without a Bearer token
+    const initResp = await mcpRpc('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'chatgpt-test', version: '1.0.0' },
+    });
+    assert.equal(initResp.status, 200);
+    const initResult = initResp.json?.['result'] as {
+      serverInfo?: { name?: string };
+      capabilities?: { tools?: Record<string, unknown> };
+    };
+    assert.equal(initResult.serverInfo?.name, 'myplan-mcp-server');
+    assert.ok(initResult.capabilities?.tools);
+
+    // Mixed-auth discovery: notifications/initialized and ping succeed without a Bearer token
+    const notifResp = await mcpRpc('notifications/initialized', {});
+    assert.ok(notifResp.status === 200 || notifResp.status === 202);
+    const pingResp = await mcpRpc('ping', {});
+    assert.equal(pingResp.status, 200);
+
+    // Mixed-auth discovery: tools/list succeeds without a Bearer token
+    const unauthList = await mcpRpc('tools/list', {});
+    assert.equal(unauthList.status, 200);
+    const unauthTools = (unauthList.json?.['result'] as { tools?: Array<{ name: string }> })?.tools ?? [];
+    assert.equal(unauthTools.length, 12);
+
+    // Non-discovery endpoints and unknown RPC methods remain strictly 401
+    const unauthGet = await fetch(`${baseUrl}/mcp`, { method: 'GET' });
+    assert.equal(unauthGet.status, 401);
+    assert.ok((unauthGet.headers.get('www-authenticate') ?? '').includes('/.well-known/oauth-protected-resource/mcp'));
+
+    const unauthDelete = await fetch(`${baseUrl}/mcp`, { method: 'DELETE' });
+    assert.equal(unauthDelete.status, 401);
+
+    const unknownRpc = await mcpRpc('resources/list', {});
+    assert.equal(unknownRpc.status, 401);
+    assert.ok((unknownRpc.headers.get('www-authenticate') ?? '').includes('/.well-known/oauth-protected-resource/mcp'));
   });
 
   it('renders dedicated Google Sign-In page and enforces CSRF cookie on /oauth/google/start', async () => {
@@ -287,8 +319,8 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
     assert.ok(location.includes('prompt=select_account'));
   });
 
-  it('registers all 12 tools with exact annotations and JSON outputSchemas', async () => {
-    const resp = await mcpRpc('tools/list', {}, accessToken);
+  it('registers all 12 tools with exact annotations, JSON outputSchemas, and _meta.securitySchemes', async () => {
+    const resp = await mcpRpc('tools/list', {});
     assert.equal(resp.status, 200);
     const toolList = (resp.json?.['result'] as {
       tools: Array<{
@@ -302,31 +334,73 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
           type?: string;
           properties?: Record<string, unknown>;
         };
+        _meta?: {
+          securitySchemes?: Array<{ type: string; scopes?: string[] }>;
+        };
       }>;
     }).tools ?? [];
 
-    const expectedAnnotations: Record<
+    const expectedMeta: Record<
       ToolName,
-      { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean }
+      {
+        annotations: { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean };
+        scope: 'myplan:read' | 'myplan:write';
+      }
     > = {
-      get_user_profile: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      get_goals: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      get_activities: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      get_daily_schedule: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      get_weekly_schedule: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      get_statistics: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      find_free_time: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-      set_user_timezone: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      create_activity: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      update_activity: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-      delete_activity: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-      create_daily_plan: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      get_user_profile: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      get_goals: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      get_activities: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      get_daily_schedule: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      get_weekly_schedule: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      get_statistics: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      find_free_time: {
+        annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:read',
+      },
+      set_user_timezone: {
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:write',
+      },
+      create_activity: {
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:write',
+      },
+      update_activity: {
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        scope: 'myplan:write',
+      },
+      delete_activity: {
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+        scope: 'myplan:write',
+      },
+      create_daily_plan: {
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+        scope: 'myplan:write',
+      },
     };
 
     const byName = new Map(toolList.map((tool) => [tool.name, tool]));
     assert.equal(byName.size, 12);
 
-    for (const [name, expected] of Object.entries(expectedAnnotations)) {
+    for (const [name, expected] of Object.entries(expectedMeta)) {
       const tool = byName.get(name);
       assert.ok(tool, `Missing registered MCP tool: ${name}`);
       assert.deepEqual(
@@ -335,8 +409,13 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
           destructiveHint: tool.annotations?.destructiveHint,
           openWorldHint: tool.annotations?.openWorldHint,
         },
-        expected,
+        expected.annotations,
         `Unexpected annotations for ${name}`,
+      );
+      assert.deepEqual(
+        tool._meta?.securitySchemes,
+        [{ type: 'oauth2', scopes: [expected.scope] }],
+        `Unexpected _meta.securitySchemes for ${name}`,
       );
       assert.equal(tool.outputSchema?.type, 'object', `Missing object outputSchema for ${name}`);
       assert.ok(tool.outputSchema?.properties?.['ok'], `Missing ok property in outputSchema for ${name}`);
@@ -874,6 +953,295 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       });
       assert.equal(badPlan.isError, true);
       assert.match(badPlan.content?.[0]?.text ?? '', /notes.*not supported/i);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('enforces ChatGPT native OAuth challenges (_meta["mcp/www_authenticate"]), rejects bad/expired/wrong-resource tokens, enforces insufficient_scope, and never touches repository or leaks secrets', async () => {
+    const authConfig = loadConfig({
+      NODE_ENV: 'test',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://mcp.example.test',
+      GOOGLE_OAUTH_CLIENT_ID: 'google-client-id.apps.googleusercontent.com',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+    });
+    const repo = new FakeMyPlanRepository();
+    let repoCallCount = 0;
+    const trackedRepo = new Proxy(repo, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (typeof value === 'function') {
+          return (...args: unknown[]) => {
+            repoCallCount += 1;
+            return value.apply(target, args);
+          };
+        }
+        return value;
+      },
+    });
+    const tokenStore = new OAuthTokenStore();
+    const oauth = new OAuthService(authConfig, tokenStore, null);
+    const app = createApp({
+      config: authConfig,
+      oauth,
+      tools: {
+        repository: trackedRepo,
+        confirmations: new ConfirmationStore(300, authConfig.publicBaseUrl),
+        idempotency: new IdempotencyStore(300),
+        timezones: new UserTimezoneStore(),
+      },
+    });
+
+    const srv = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = srv.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const localBase = `http://127.0.0.1:${addr.port}`;
+
+      const rpc = async (
+        method: string,
+        params: Record<string, unknown>,
+        authHeader?: string,
+      ) => {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        };
+        if (authHeader) headers['Authorization'] = authHeader;
+        const resp = await fetch(`${localBase}/mcp`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ jsonrpc: '2.0', id: 'req-1', method, params }),
+        });
+        const text = await resp.text();
+        const dataLine = text.split('\n').find((line) => line.startsWith('data: '));
+        const json = dataLine
+          ? (JSON.parse(dataLine.slice(6)) as Record<string, unknown>)
+          : text
+            ? (JSON.parse(text) as Record<string, unknown>)
+            : null;
+        return { status: resp.status, json, headers: resp.headers, raw: text };
+      };
+
+      const expectedMetaUrl =
+        'https://mcp.example.test/.well-known/oauth-protected-resource/mcp';
+
+      // 1. Unauthenticated tools/call (even with missing required args) returns _meta["mcp/www_authenticate"]
+      const unauthCall = await rpc('tools/call', {
+        name: 'get_daily_schedule',
+        arguments: {},
+      });
+      assert.equal(unauthCall.status, 200);
+      const unauthResult = unauthCall.json?.['result'] as {
+        isError?: boolean;
+        _meta?: { 'mcp/www_authenticate'?: string[] };
+        content?: Array<{ text: string }>;
+      };
+      assert.equal(unauthResult.isError, true);
+      const unauthChallenge = unauthResult._meta?.['mcp/www_authenticate']?.[0] ?? '';
+      assert.ok(unauthChallenge.includes(`resource_metadata="${expectedMetaUrl}"`));
+      assert.ok(unauthChallenge.includes('error="invalid_token"'));
+      assert.ok(unauthChallenge.includes('scope="myplan:read"'));
+      const unauthEnv = JSON.parse(unauthResult.content?.[0]?.text ?? '{}') as {
+        error?: { code?: string };
+      };
+      assert.equal(unauthEnv.error?.code, 'AUTHENTICATION_REQUIRED');
+
+      // 2. Unauthenticated unknown tool name must NOT reflect untrusted caller input
+      const unauthUnknown = await rpc('tools/call', {
+        name: 'evil_<script>_tool',
+        arguments: {},
+      });
+      assert.equal(unauthUnknown.status, 200);
+      assert.ok(!unauthUnknown.raw.includes('evil_<script>_tool'));
+
+      // 3. Invalid / malformed token rejected on both tools/list (401) and tools/call (_meta challenge)
+      const badToken = 'mpa_totally_invalid_secret_token_999';
+      const invalidList = await rpc('tools/list', {}, `Bearer ${badToken}`);
+      assert.equal(invalidList.status, 401);
+      assert.ok(!invalidList.raw.includes(badToken));
+
+      const invalidCall = await rpc(
+        'tools/call',
+        { name: 'create_activity', arguments: {} },
+        `Bearer ${badToken}`,
+      );
+      assert.equal(invalidCall.status, 200);
+      const invalidResult = invalidCall.json?.['result'] as {
+        isError?: boolean;
+        _meta?: { 'mcp/www_authenticate'?: string[] };
+        content?: Array<{ text: string }>;
+      };
+      assert.equal(invalidResult.isError, true);
+      const invalidChallenge = invalidResult._meta?.['mcp/www_authenticate']?.[0] ?? '';
+      assert.ok(invalidChallenge.includes(`resource_metadata="${expectedMetaUrl}"`));
+      assert.ok(invalidChallenge.includes('error="invalid_token"'));
+      assert.ok(invalidChallenge.includes('scope="myplan:write"'));
+      assert.ok(!invalidCall.raw.includes(badToken));
+      assert.ok(!invalidCall.raw.includes('stack'));
+
+      const malformedCall = await rpc(
+        'tools/call',
+        { name: 'get_goals', arguments: {} },
+        'Basic not-a-bearer-token',
+      );
+      assert.equal(malformedCall.status, 200);
+      assert.equal(
+        (malformedCall.json?.['result'] as { isError?: boolean })?.isError,
+        true,
+      );
+      assert.ok(!malformedCall.raw.includes('not-a-bearer-token'));
+
+      // 4. Expired access token rejected
+      const expiredToken = 'mpa_expired_token_value_123';
+      await tokenStore.saveAccountLink({
+        linkId: 'lnk-expired',
+        familyId: 'fam-expired',
+        clientId: 'client-test',
+        firebaseUid: 'uid-expired',
+        email: 'expired@example.com',
+        emailVerified: true,
+        displayName: 'Expired',
+        scopes: ['myplan:read'],
+        resource: 'https://mcp.example.test/mcp',
+        createdAt: Date.now() - 10_000,
+        updatedAt: Date.now() - 10_000,
+        revoked: false,
+      });
+      await tokenStore.saveAccessToken({
+        tokenId: 'tok-expired',
+        tokenHash: crypto.createHash('sha256').update(expiredToken, 'utf8').digest('hex'),
+        familyId: 'fam-expired',
+        linkId: 'lnk-expired',
+        clientId: 'client-test',
+        firebaseUid: 'uid-expired',
+        email: 'expired@example.com',
+        emailVerified: true,
+        displayName: 'Expired',
+        scopes: ['myplan:read'],
+        resource: 'https://mcp.example.test/mcp',
+        expiresAt: Date.now() - 1000,
+        revoked: false,
+      });
+      const expiredList = await rpc('tools/list', {}, `Bearer ${expiredToken}`);
+      assert.equal(expiredList.status, 401);
+      const expiredCall = await rpc(
+        'tools/call',
+        { name: 'get_user_profile', arguments: {} },
+        `Bearer ${expiredToken}`,
+      );
+      const expiredResult = expiredCall.json?.['result'] as {
+        isError?: boolean;
+        _meta?: { 'mcp/www_authenticate'?: string[] };
+      };
+      assert.equal(expiredResult.isError, true);
+      assert.ok(expiredResult._meta?.['mcp/www_authenticate']?.[0]?.includes('error="invalid_token"'));
+      assert.ok(!expiredCall.raw.includes(expiredToken));
+      assert.ok(!expiredCall.raw.includes('uid-expired'));
+
+      // 5. Wrong-resource / wrong-audience token rejected
+      const wrongResToken = 'mpa_wrong_resource_token_456';
+      await tokenStore.saveAccountLink({
+        linkId: 'lnk-wrong-res',
+        familyId: 'fam-wrong-res',
+        clientId: 'client-test',
+        firebaseUid: 'uid-wrong-res',
+        email: 'wrong@example.com',
+        emailVerified: true,
+        displayName: 'Wrong',
+        scopes: ['myplan:read', 'myplan:write'],
+        resource: 'https://other-server.example.test/mcp',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        revoked: false,
+      });
+      await tokenStore.saveAccessToken({
+        tokenId: 'tok-wrong-res',
+        tokenHash: crypto.createHash('sha256').update(wrongResToken, 'utf8').digest('hex'),
+        familyId: 'fam-wrong-res',
+        linkId: 'lnk-wrong-res',
+        clientId: 'client-test',
+        firebaseUid: 'uid-wrong-res',
+        email: 'wrong@example.com',
+        emailVerified: true,
+        displayName: 'Wrong',
+        scopes: ['myplan:read', 'myplan:write'],
+        resource: 'https://other-server.example.test/mcp',
+        expiresAt: Date.now() + 60_000,
+        revoked: false,
+      });
+      const wrongResList = await rpc('tools/list', {}, `Bearer ${wrongResToken}`);
+      assert.equal(wrongResList.status, 401);
+      const wrongResCall = await rpc(
+        'tools/call',
+        { name: 'get_goals', arguments: {} },
+        `Bearer ${wrongResToken}`,
+      );
+      const wrongResResult = wrongResCall.json?.['result'] as {
+        isError?: boolean;
+        _meta?: { 'mcp/www_authenticate'?: string[] };
+      };
+      assert.equal(wrongResResult.isError, true);
+      assert.ok(wrongResResult._meta?.['mcp/www_authenticate']?.[0]?.includes('error="invalid_token"'));
+      assert.ok(!wrongResCall.raw.includes(wrongResToken));
+      assert.ok(!wrongResCall.raw.includes('uid-wrong-res'));
+
+      // Verify zero repository calls occurred across ALL unauthenticated/invalid/expired/wrong-resource attempts
+      assert.equal(repoCallCount, 0);
+
+      // 6. Token with read-only scope calling a write tool returns insufficient_scope challenge
+      const readClient = await oauth.registerDynamicClient({
+        client_name: 'ReadOnly Test',
+        redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/ro'],
+      });
+      const roVerifier = crypto.randomBytes(32).toString('base64url');
+      const roCode = await oauth.issueAuthorizationCode({
+        clientId: readClient.client_id,
+        redirectUri: readClient.redirect_uris[0]!,
+        codeChallenge: computePkceS256Challenge(roVerifier),
+        scopes: ['myplan:read'],
+        firebaseUid: 'uid-ro',
+        email: 'ro@example.com',
+        displayName: 'RO',
+      });
+      const roPair = await oauth.exchangeAuthorizationCode({
+        code: roCode,
+        client_id: readClient.client_id,
+        redirect_uri: readClient.redirect_uris[0]!,
+        code_verifier: roVerifier,
+      });
+      const insuffCall = await rpc(
+        'tools/call',
+        {
+          name: 'create_activity',
+          arguments: {
+            title: 'Blocked write',
+            date: '2026-12-23',
+            startMinutes: 600,
+            durationMinutes: 30,
+            idempotencyKey: 'ro-blocked-1',
+          },
+        },
+        `Bearer ${roPair.access_token}`,
+      );
+      const insuffResult = insuffCall.json?.['result'] as {
+        isError?: boolean;
+        _meta?: { 'mcp/www_authenticate'?: string[] };
+        content?: Array<{ text: string }>;
+      };
+      assert.equal(insuffResult.isError, true);
+      assert.ok(insuffResult._meta?.['mcp/www_authenticate']?.[0]?.includes('error="insufficient_scope"'));
+      assert.ok(insuffResult._meta?.['mcp/www_authenticate']?.[0]?.includes('scope="myplan:write"'));
+      assert.equal(
+        (JSON.parse(insuffResult.content?.[0]?.text ?? '{}') as { error?: { code?: string } }).error?.code,
+        'PERMISSION_DENIED',
+      );
+      assert.ok(!insuffCall.raw.includes(roPair.access_token));
+      assert.equal(repoCallCount, 0);
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }

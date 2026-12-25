@@ -100,33 +100,33 @@
       <div class="brand">MyPlan MCP</div>
       <h1>Support &amp; Help</h1>
       <p class="meta">
-        Operator: <strong>[LEGAL_ENTITY_NAME]</strong> &middot;
-        Service URL: <strong>[PRODUCTION_BASE_URL]</strong> &middot;
-        Updated: <strong>[EFFECTIVE_DATE]</strong>
+        Publisher: <strong>Pooya Zarei</strong> (individual developer) &middot;
+        Service URL: <strong>https://myplan-mcp-server.sakooapps.ir</strong> &middot;
+        Updated: <strong>December 25, 2026</strong>
       </p>
 
       <div class="notice">
-        <strong>Pre-Launch Note:</strong> Replace placeholder contact details before public launch.
-        Never email passwords, OAuth tokens, confirmation links, or sensitive credentials.
+        <strong>Security Reminder:</strong> Never email passwords, OAuth access or refresh tokens,
+        confirmation links, or sensitive credentials when contacting support.
       </div>
 
       <h2>Contact Support</h2>
       <div class="contact-box">
-        <strong>Support email:</strong> [SUPPORT_CONTACT_EMAIL]<br />
-        <strong>Privacy inquiries:</strong> [PRIVACY_CONTACT_EMAIL]<br />
-        <strong>Operator:</strong> [LEGAL_ENTITY_NAME], [REGISTERED_ADDRESS]<br />
-        <strong>Jurisdiction:</strong> [JURISDICTION]
+        <strong>Support &amp; privacy email:</strong> <a href="mailto:poorya2293@gmail.com">poorya2293@gmail.com</a><br />
+        <strong>Publisher:</strong> Pooya Zarei (individual developer)<br />
+        <strong>Jurisdiction:</strong> Iran<br />
+        <strong>Postal address:</strong> Not published (email is the public contact method).
       </div>
       <p>
         When reporting an issue, please include the approximate UTC time, the action you tried to
         perform, and any non-sensitive error code shown. Do not send access tokens or full
-        confirmation URLs.
+        confirmation URLs. No fixed support response-time SLA is promised.
       </p>
 
       <h2>Connecting Your MyPlan Account</h2>
       <ol>
         <li>Make sure you already have an active account in the MyPlan Android app linked to a Google account.</li>
-        <li>Start the connection flow from your AI assistant client.</li>
+        <li>Start the connection flow from your AI assistant client (for example, ChatGPT).</li>
         <li>Click <strong>Continue with Google</strong> and sign in with the Google account registered in MyPlan (it does not need to match your ChatGPT email).</li>
         <li>Review the requested permissions (<code>myplan:read</code> and, if needed, <code>myplan:write</code>) before authorizing.</li>
       </ol>
@@ -146,7 +146,7 @@
       <h2>Disconnecting or Revoking Access</h2>
       <ul>
         <li>Disconnect MyPlan from your ChatGPT app/connector settings to stop new requests.</li>
-        <li>Revoke individual tokens via <code>POST [PRODUCTION_BASE_URL]/oauth/revoke</code> or revoke all active sessions with a valid Bearer token via <code>POST [PRODUCTION_BASE_URL]/oauth/revoke-all</code>.</li>
+        <li>Revoke individual tokens via <code>POST https://myplan-mcp-server.sakooapps.ir/oauth/revoke</code> or revoke all active sessions with a valid Bearer token via <code>POST https://myplan-mcp-server.sakooapps.ir/oauth/revoke-all</code>.</li>
       </ul>
 
       <h2>Troubleshooting Common Issues</h2>

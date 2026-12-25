@@ -1,3 +1,4 @@
+import type { AuthFailureInfo } from '../auth/middleware.js';
 import type { AuthenticatedUser } from '../auth/types.js';
 import type { MyPlanRepository } from '../firebase/repository.js';
 import type { ConfirmationStoreLike } from '../permissions/confirmationStore.js';
@@ -14,6 +15,13 @@ export interface ToolRuntimeDeps {
 export interface ToolExecutionContext {
   auth: AuthenticatedUser;
   deps: ToolRuntimeDeps;
+}
+
+export interface McpServerToolContext {
+  auth: AuthenticatedUser | null;
+  deps?: ToolRuntimeDeps;
+  authFailure?: AuthFailureInfo;
+  resourceMetadataUrl: string;
 }
 
 export interface McpToolEnvelope<T = unknown> {

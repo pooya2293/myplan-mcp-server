@@ -2,6 +2,12 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { ZodError } from 'zod';
 import {
+  MISSING_TOKEN_FAILURE,
+  buildMcpWwwAuthenticateChallenge,
+  type AuthFailureInfo,
+} from '../auth/middleware.js';
+import type { OAuthScope } from '../auth/types.js';
+import {
   EntityNotFoundError,
   OwnershipViolationError,
   UnsupportedSchemaFieldError,
@@ -10,6 +16,7 @@ import { SchemaNotConfiguredError } from '../firebase/schema.mapping.js';
 import {
   ConfirmationRequiredError,
   PermissionDeniedError,
+  TOOL_PERMISSION_RULES,
   type PermissionCategory,
 } from '../permissions/policy.js';
 import {
@@ -40,7 +47,11 @@ import {
   runGetUserProfile,
   runGetWeeklySchedule,
 } from './readTools.js';
-import type { McpToolEnvelope, ToolExecutionContext } from './types.js';
+import type {
+  McpServerToolContext,
+  McpToolEnvelope,
+  ToolExecutionContext,
+} from './types.js';
 import {
   runCreateActivity,
   runCreateDailyPlan,
@@ -67,7 +78,59 @@ const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: false,
 };
 
-function toMcpResponse(envelope: McpToolEnvelope, isError = false) {
+/**
+ * Returns OpenAI/MCP tool-level OAuth security scheme metadata derived directly
+ * from `TOOL_PERMISSION_RULES`. None of the private MyPlan tools declare `noauth`.
+ */
+export function getToolSecurityMeta(toolName: string): {
+  securitySchemes: Array<{ type: 'oauth2'; scopes: OAuthScope[] }>;
+} {
+  const rule = TOOL_PERMISSION_RULES[toolName];
+  if (!rule) {
+    throw new Error(`Missing permission rule for MCP tool "${toolName}".`);
+  }
+  return {
+    securitySchemes: [{ type: 'oauth2', scopes: [rule.requiredScope] }],
+  };
+}
+
+/**
+ * Builds a safe MCP tool error envelope containing `_meta["mcp/www_authenticate"]`
+ * to trigger ChatGPT's native OAuth sign-in / account-linking flow.
+ * Never echoes tokens, secrets, Firebase IDs, or caller-supplied untrusted strings.
+ */
+export function buildMcpAuthChallengeResult(
+  rawToolName: unknown,
+  resourceMetadataUrl: string,
+  failure: AuthFailureInfo,
+) {
+  const rule =
+    typeof rawToolName === 'string' && Object.hasOwn(TOOL_PERMISSION_RULES, rawToolName)
+      ? TOOL_PERMISSION_RULES[rawToolName]
+      : undefined;
+  const safeTool = rule ? rule.toolName : 'unknown';
+  const permissionCategory: PermissionCategory = rule?.baseCategory ?? 'READ_ONLY';
+  const envelope: McpToolEnvelope = {
+    ok: false,
+    tool: safeTool,
+    permissionCategory,
+    error: {
+      code: failure.code === 'missing_token' ? 'AUTHENTICATION_REQUIRED' : 'INVALID_TOKEN',
+      message: failure.errorDescription,
+    },
+  };
+  return toMcpResponse(envelope, true, {
+    'mcp/www_authenticate': [
+      buildMcpWwwAuthenticateChallenge(resourceMetadataUrl, failure, rule?.requiredScope),
+    ],
+  });
+}
+
+function toMcpResponse(
+  envelope: McpToolEnvelope,
+  isError = false,
+  meta?: Record<string, unknown>,
+) {
   const content = [
     {
       type: 'text' as const,
@@ -75,18 +138,24 @@ function toMcpResponse(envelope: McpToolEnvelope, isError = false) {
     },
   ];
   if (isError) {
-    return { isError: true, content };
+    return {
+      isError: true,
+      content,
+      ...(meta ? { _meta: meta } : {}),
+    };
   }
   return {
     isError: false,
     content,
     structuredContent: envelope as unknown as Record<string, unknown>,
+    ...(meta ? { _meta: meta } : {}),
   };
 }
 
 function handleToolError(
   tool: string,
   permissionCategory: PermissionCategory,
+  resourceMetadataUrl: string,
   err: unknown,
 ) {
   if (err instanceof ConfirmationRequiredError) {
@@ -107,8 +176,36 @@ function handleToolError(
       true,
     );
   }
+  if (err instanceof PermissionDeniedError) {
+    const rule = TOOL_PERMISSION_RULES[tool];
+    const isMissingScope = Boolean(rule && err.message.includes('missing required scope'));
+    const meta = isMissingScope && rule
+      ? {
+          'mcp/www_authenticate': [
+            buildMcpWwwAuthenticateChallenge(
+              resourceMetadataUrl,
+              {
+                code: 'invalid_token',
+                oauthError: 'insufficient_scope',
+                errorDescription: err.message,
+              },
+              rule.requiredScope,
+            ),
+          ],
+        }
+      : undefined;
+    return toMcpResponse(
+      {
+        ok: false,
+        tool,
+        permissionCategory,
+        error: { code: err.code, message: err.message },
+      },
+      true,
+      meta,
+    );
+  }
   if (
-    err instanceof PermissionDeniedError ||
     err instanceof SchemaNotConfiguredError ||
     err instanceof IdempotencyConflictError ||
     err instanceof IdempotencyInProgressError ||
@@ -153,18 +250,26 @@ function handleToolError(
 
 /**
  * Registers all 12 MyPlan MCP tools using `registerTool` with explicit
- * annotations and output schemas, permanently binding every invocation to the
- * verified request's Firebase UID.
+ * annotations, output schemas, and `_meta.securitySchemes`.
+ * When `ctx.auth` is null (discovery mode), every tool invocation fails closed
+ * with `_meta["mcp/www_authenticate"]` and holds zero repository references.
  */
-export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext): void {
+export function registerMyPlanTools(server: McpServer, ctx: McpServerToolContext): void {
   const wrap = <T>(
     toolName: string,
     defaultCategory: PermissionCategory,
     fn: (input: unknown, context: ToolExecutionContext) => Promise<T>,
   ) => {
     return async (input: unknown) => {
+      if (!ctx.auth || !ctx.deps) {
+        return buildMcpAuthChallengeResult(
+          toolName,
+          ctx.resourceMetadataUrl,
+          ctx.authFailure ?? MISSING_TOKEN_FAILURE,
+        );
+      }
       try {
-        const result = await fn(input, ctx);
+        const result = await fn(input, { auth: ctx.auth, deps: ctx.deps });
         const maybeMeta = result as {
           deduplicated?: boolean;
           permissionCategory?: PermissionCategory;
@@ -179,7 +284,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
           data: result,
         });
       } catch (err) {
-        return handleToolError(toolName, defaultCategory, err);
+        return handleToolError(toolName, defaultCategory, ctx.resourceMetadataUrl, err);
       }
     };
   };
@@ -193,6 +298,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetUserProfileInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_user_profile.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_user_profile'),
     },
     wrap('get_user_profile', 'READ_ONLY', runGetUserProfile),
   );
@@ -205,6 +311,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetGoalsInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_goals.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_goals'),
     },
     wrap('get_goals', 'READ_ONLY', runGetGoals),
   );
@@ -217,6 +324,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetActivitiesInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_activities.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_activities'),
     },
     wrap('get_activities', 'READ_ONLY', runGetActivities),
   );
@@ -229,6 +337,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetDailyScheduleInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_daily_schedule.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_daily_schedule'),
     },
     wrap('get_daily_schedule', 'READ_ONLY', runGetDailySchedule),
   );
@@ -241,6 +350,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetWeeklyScheduleInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_weekly_schedule.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_weekly_schedule'),
     },
     wrap('get_weekly_schedule', 'READ_ONLY', runGetWeeklySchedule),
   );
@@ -253,6 +363,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: GetStatisticsInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.get_statistics.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('get_statistics'),
     },
     wrap('get_statistics', 'READ_ONLY', runGetStatistics),
   );
@@ -265,6 +376,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: FindFreeTimeInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.find_free_time.shape,
       annotations: READ_ONLY_ANNOTATIONS,
+      _meta: getToolSecurityMeta('find_free_time'),
     },
     wrap('find_free_time', 'READ_ONLY', runFindFreeTime),
   );
@@ -277,6 +389,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: SetUserTimezoneInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.set_user_timezone.shape,
       annotations: WRITE_ANNOTATIONS,
+      _meta: getToolSecurityMeta('set_user_timezone'),
     },
     wrap('set_user_timezone', 'SCHEDULING_WRITE', runSetUserTimezone),
   );
@@ -290,6 +403,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: CreateActivityInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.create_activity.shape,
       annotations: WRITE_ANNOTATIONS,
+      _meta: getToolSecurityMeta('create_activity'),
     },
     wrap('create_activity', 'SCHEDULING_WRITE', runCreateActivity),
   );
@@ -303,6 +417,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: UpdateActivityInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.update_activity.shape,
       annotations: WRITE_ANNOTATIONS,
+      _meta: getToolSecurityMeta('update_activity'),
     },
     wrap('update_activity', 'SCHEDULING_WRITE', runUpdateActivity),
   );
@@ -316,6 +431,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: DeleteActivityInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.delete_activity.shape,
       annotations: DESTRUCTIVE_ANNOTATIONS,
+      _meta: getToolSecurityMeta('delete_activity'),
     },
     wrap('delete_activity', 'HIGH_IMPACT', runDeleteActivity),
   );
@@ -332,6 +448,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
       inputSchema: CreateDailyPlanInputSchema,
       outputSchema: TOOL_OUTPUT_SCHEMAS.create_daily_plan.shape,
       annotations: DESTRUCTIVE_ANNOTATIONS,
+      _meta: getToolSecurityMeta('create_daily_plan'),
     },
     wrap('create_daily_plan', 'SCHEDULING_WRITE', runCreateDailyPlan),
   );

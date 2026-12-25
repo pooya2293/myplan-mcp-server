@@ -5,7 +5,12 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import cookieParser from 'cookie-parser';
 import express, { type Express, type Request, type Response } from 'express';
 import { z } from 'zod';
-import { requireBearerAuth } from '../auth/middleware.js';
+import {
+  MISSING_TOKEN_FAILURE,
+  getResourceMetadataUrl,
+  optionalBearerAuth,
+  requireBearerAuth,
+} from '../auth/middleware.js';
 import {
   CONFIRMATION_SESSION_COOKIE,
   OAUTH_STATE_COOKIE,
@@ -31,8 +36,9 @@ import {
   isValidConfirmationTokenHash,
 } from '../permissions/confirmationStore.js';
 import { TOOL_PERMISSION_RULES } from '../permissions/policy.js';
+import { buildMcpAuthChallengeResult } from '../tools/registerTools.js';
 import type { ToolRuntimeDeps } from '../tools/types.js';
-import { createUserScopedMcpServer } from './mcpFactory.js';
+import { createDiscoveryMcpServer, createUserScopedMcpServer } from './mcpFactory.js';
 
 export interface ReadinessSnapshot {
   configValid: boolean;
@@ -767,12 +773,105 @@ export function createApp({
 
   app.post('/confirmations/reject', authGate, handleConfirmationDecision('reject'));
 
-  // Stateless Streamable HTTP MCP endpoint.
-  // Every request independently validates the OAuth 2.1 Bearer token and constructs
-  // a fresh McpServer permanently bound to that user's verified Firebase UID.
-  app.post('/mcp', authGate, async (req: Request, res: Response) => {
-    const user = req.authUser!;
-    const mcpServer = createUserScopedMcpServer(user, tools);
+  // Stateless Streamable HTTP MCP endpoint (mixed auth).
+  // - Discovery lifecycle (`initialize`, `notifications/initialized`, `ping`, `tools/list`)
+  //   succeeds without a token using a discovery-only McpServer holding zero repository refs.
+  // - An explicit invalid/expired/revoked/wrong-resource token is rejected with HTTP 401 on
+  //   discovery/unknown methods and with `_meta["mcp/www_authenticate"]` on `tools/call`.
+  // - Every protected `tools/call` strictly requires a valid OAuth 2.1 Bearer token bound to
+  //   the canonical resource URI and executes in a fresh McpServer permanently scoped to
+  //   that user's verified Firebase UID.
+  const optionalAuthGate = optionalBearerAuth(oauth, config);
+  const resourceMetadataUrl = getResourceMetadataUrl(config);
+  const discoveryMethods = new Set([
+    'initialize',
+    'notifications/initialized',
+    'ping',
+    'tools/list',
+  ]);
+  const extractRpcId = (msg: unknown): string | number | null => {
+    if (!msg || typeof msg !== 'object') return null;
+    const rawId = (msg as { id?: unknown }).id;
+    if (typeof rawId === 'string') return rawId;
+    if (typeof rawId === 'number' && Number.isFinite(rawId)) return rawId;
+    return null;
+  };
+  const isDiscoveryMessage = (msg: unknown): boolean => {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return false;
+    const method = (msg as { method?: unknown }).method;
+    return typeof method === 'string' && discoveryMethods.has(method);
+  };
+
+  app.post('/mcp', optionalAuthGate, async (req: Request, res: Response) => {
+    const user = req.authUser;
+    let mcpServer;
+
+    if (!user) {
+      const failure = req.authFailure ?? MISSING_TOKEN_FAILURE;
+      const body = req.body as unknown;
+
+      if (Array.isArray(body)) {
+        const allDiscovery = body.length > 0 && body.every(isDiscoveryMessage);
+        if (!allDiscovery || failure.code === 'invalid_token') {
+          res.setHeader(
+            'WWW-Authenticate',
+            failure.code === 'invalid_token'
+              ? `Bearer realm="myplan-mcp", error="invalid_token", resource_metadata="${resourceMetadataUrl}"`
+              : `Bearer realm="myplan-mcp", resource_metadata="${resourceMetadataUrl}"`,
+          );
+          res.status(401).json({
+            error: failure.code === 'invalid_token' ? 'invalid_token' : 'unauthorized',
+            error_description: failure.errorDescription,
+          });
+          return;
+        }
+        mcpServer = createDiscoveryMcpServer(resourceMetadataUrl, failure);
+      } else if (body && typeof body === 'object') {
+        const method = (body as { method?: unknown }).method;
+        if (method === 'tools/call') {
+          const params = (body as { params?: unknown }).params;
+          const toolName =
+            params && typeof params === 'object' ? (params as { name?: unknown }).name : undefined;
+          res.status(200).json({
+            jsonrpc: '2.0',
+            id: extractRpcId(body),
+            result: buildMcpAuthChallengeResult(toolName, resourceMetadataUrl, failure),
+          });
+          return;
+        }
+
+        if (isDiscoveryMessage(body) && failure.code === 'missing_token') {
+          mcpServer = createDiscoveryMcpServer(resourceMetadataUrl, failure);
+        } else {
+          res.setHeader(
+            'WWW-Authenticate',
+            failure.code === 'invalid_token'
+              ? `Bearer realm="myplan-mcp", error="invalid_token", resource_metadata="${resourceMetadataUrl}"`
+              : `Bearer realm="myplan-mcp", resource_metadata="${resourceMetadataUrl}"`,
+          );
+          res.status(401).json({
+            error: failure.code === 'invalid_token' ? 'invalid_token' : 'unauthorized',
+            error_description: failure.errorDescription,
+          });
+          return;
+        }
+      } else {
+        res.setHeader(
+          'WWW-Authenticate',
+          failure.code === 'invalid_token'
+            ? `Bearer realm="myplan-mcp", error="invalid_token", resource_metadata="${resourceMetadataUrl}"`
+            : `Bearer realm="myplan-mcp", resource_metadata="${resourceMetadataUrl}"`,
+        );
+        res.status(401).json({
+          error: failure.code === 'invalid_token' ? 'invalid_token' : 'unauthorized',
+          error_description: failure.errorDescription,
+        });
+        return;
+      }
+    } else {
+      mcpServer = createUserScopedMcpServer(user, tools, resourceMetadataUrl);
+    }
+
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
     });
@@ -785,7 +884,7 @@ export function createApp({
     try {
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res, req.body);
-    } catch (err) {
+    } catch {
       if (!res.headersSent) {
         res.status(500).json({
           jsonrpc: '2.0',

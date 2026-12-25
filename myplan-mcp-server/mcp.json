@@ -3,15 +3,15 @@
   "mcpServers": {
     "myplan": {
       "type": "streamable-http",
-      "url": "https://myplan-mcp.example.com/mcp",
+      "url": "https://myplan-mcp-server.sakooapps.ir/mcp",
       "extensions": {
         "com.openai": {
           "auth": {
-            "type": "oauth",
-            "authorizationUrl": "https://myplan-mcp.example.com/oauth/authorize",
-            "tokenUrl": "https://myplan-mcp.example.com/oauth/token",
-            "registrationUrl": "https://myplan-mcp.example.com/oauth/register",
-            "resource": "https://myplan-mcp.example.com/mcp",
+            "type": "mixed",
+            "authorizationUrl": "https://myplan-mcp-server.sakooapps.ir/oauth/authorize",
+            "tokenUrl": "https://myplan-mcp-server.sakooapps.ir/oauth/token",
+            "registrationUrl": "https://myplan-mcp-server.sakooapps.ir/oauth/register",
+            "resource": "https://myplan-mcp-server.sakooapps.ir/mcp",
             "baseScopes": ["openid", "email"],
             "defaultScopes": ["myplan:read", "myplan:write"],
             "client": {

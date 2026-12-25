@@ -162,10 +162,11 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
     }
   });
 
-  it('serves /privacy, /terms, and /support with strict CSP, required placeholders, draft notices, and zero internal IDs or secrets', async () => {
-    const config = makeConfig();
+  it('serves /privacy, /terms, and /support with strict CSP, confirmed publisher info, zero unresolved placeholders, and zero secrets', async () => {
+    const config = makeConfig({ PUBLIC_BASE_URL: 'https://myplan-mcp-server.sakooapps.ir' });
     const app = buildTestApp(config);
-    const requiredPlaceholders = [
+    const forbiddenPlaceholders = [
+      'myplan-mcp.example.com',
       '[LEGAL_ENTITY_NAME]',
       '[PRIVACY_CONTACT_EMAIL]',
       '[SUPPORT_CONTACT_EMAIL]',
@@ -189,16 +190,28 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
         const html = await resp.text();
         assert.ok(!html.includes(VERIFIED_FIREBASE_PROJECT_ID), `${route} leaked project ID`);
         assert.ok(!html.includes(VERIFIED_FIRESTORE_DATABASE_ID), `${route} leaked DB ID`);
-        assert.ok(!html.includes('poorya2293@gmail.com'), `${route} leaked developer email`);
         assert.ok(!html.includes('test-google-client-secret-placeholder'));
         assert.ok(!/<script\b/i.test(html), `${route} must not include scripts`);
 
-        for (const placeholder of requiredPlaceholders) {
+        for (const placeholder of forbiddenPlaceholders) {
           assert.ok(
-            html.includes(placeholder),
-            `${route} is missing required placeholder ${placeholder}`,
+            !html.includes(placeholder),
+            `${route} still contains placeholder ${placeholder}`,
           );
         }
+
+        // Confirmed publisher details and live domain
+        assert.ok(html.includes('Pooya Zarei'), `${route} missing publisher name`);
+        assert.ok(html.includes('poorya2293@gmail.com'), `${route} missing support email`);
+        assert.ok(html.includes('Iran'), `${route} missing jurisdiction`);
+        assert.ok(html.includes('December 25, 2026'), `${route} missing effective date`);
+        assert.ok(
+          html.includes('https://myplan-mcp-server.sakooapps.ir'),
+          `${route} missing production base URL`,
+        );
+
+        // No personal postal address published
+        assert.ok(/postal address:.*not published/i.test(html), `${route} must note postal address is not published`);
 
         // Cross-links between legal/support pages exist
         assert.ok(html.includes('href="/privacy"'));
@@ -207,8 +220,14 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
 
         if (route === '/terms') {
           assert.ok(
-            /not<\/strong> been reviewed or approved by a lawyer/i.test(html),
+            /not<\/strong>\s+been reviewed or approved by a lawyer/i.test(html),
             'Terms must explicitly state they have not been reviewed by a lawyer',
+          );
+        }
+        if (route === '/privacy') {
+          assert.ok(
+            /has not yet been\s+reviewed by qualified legal counsel/i.test(html),
+            'Privacy policy must explicitly note legal review is pending',
           );
         }
       }
@@ -226,7 +245,8 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
     ] as const) {
       assert.ok(!content.includes(VERIFIED_FIREBASE_PROJECT_ID), `${name} leaked project ID`);
       assert.ok(!content.includes(VERIFIED_FIRESTORE_DATABASE_ID), `${name} leaked DB ID`);
-      assert.ok(!content.includes('poorya2293@gmail.com'), `${name} leaked developer email`);
+      assert.ok(!content.includes('myplan-mcp.example.com'), `${name} still contains placeholder host`);
+      assert.ok(!/\[LEGAL_ENTITY_NAME\]|\[SUPPORT_CONTACT_EMAIL\]|\[PRODUCTION_BASE_URL\]/.test(content), `${name} still contains bracketed placeholder`);
       assert.ok(!/client_secret|clientSecret|private_key|api_key|password/i.test(content), `${name} must not hold secrets`);
     }
 
@@ -260,17 +280,18 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
     assert.equal(serverEntry.type, 'streamable-http');
     const mcpUrl = new URL(serverEntry.url ?? '');
     assert.equal(mcpUrl.protocol, 'https:');
+    assert.equal(mcpUrl.origin, 'https://myplan-mcp-server.sakooapps.ir');
     assert.equal(mcpUrl.pathname, '/mcp');
     assert.equal(mcpUrl.search, '');
     assert.equal(mcpUrl.hash, '');
     assert.equal(mcpUrl.username, '');
 
     const auth = serverEntry.extensions?.['com.openai']?.auth;
-    assert.equal(auth?.type, 'oauth');
-    assert.ok(auth?.authorizationUrl?.startsWith('https://'));
-    assert.ok(auth?.tokenUrl?.startsWith('https://'));
-    assert.ok(auth?.registrationUrl?.startsWith('https://'));
-    assert.equal(auth?.resource, serverEntry.url);
+    assert.equal(auth?.type, 'mixed');
+    assert.equal(auth?.authorizationUrl, 'https://myplan-mcp-server.sakooapps.ir/oauth/authorize');
+    assert.equal(auth?.tokenUrl, 'https://myplan-mcp-server.sakooapps.ir/oauth/token');
+    assert.equal(auth?.registrationUrl, 'https://myplan-mcp-server.sakooapps.ir/oauth/register');
+    assert.equal(auth?.resource, 'https://myplan-mcp-server.sakooapps.ir/mcp');
     assert.deepEqual(auth?.baseScopes, ['openid', 'email']);
     assert.deepEqual(auth?.defaultScopes, ['myplan:read', 'myplan:write']);
     assert.equal(auth?.client?.mode, 'dcr');
@@ -286,6 +307,7 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
           interface?: {
             displayName?: string;
             shortDescription?: string;
+            developerName?: string;
             websiteURL?: string;
             privacyPolicyURL?: string;
             termsOfServiceURL?: string;
@@ -320,14 +342,18 @@ describe('Stage 5 Public Submission Assets & Domain Verification', () => {
     assert.equal(plugin.name, 'myplan');
     assert.equal(typeof plugin.version, 'string');
     assert.ok((plugin.description ?? '').length > 0 && (plugin.description ?? '').length <= 30);
-    assert.equal(plugin.author?.email, '[SUPPORT_CONTACT_EMAIL]');
+    assert.equal(plugin.author?.name, 'Pooya Zarei');
+    assert.equal(plugin.author?.email, 'poorya2293@gmail.com');
+    assert.equal(plugin.author?.url, 'https://myplan-mcp-server.sakooapps.ir');
 
     const ext = plugin.extensions?.['com.openai'];
     const iface = ext?.interface;
     assert.equal(iface?.displayName, 'MyPlan');
-    assert.ok(iface?.privacyPolicyURL?.startsWith('https://'));
-    assert.ok(iface?.termsOfServiceURL?.startsWith('https://'));
-    assert.ok(iface?.supportURL?.startsWith('https://'));
+    assert.equal(iface?.developerName, 'Pooya Zarei');
+    assert.equal(iface?.websiteURL, 'https://myplan-mcp-server.sakooapps.ir');
+    assert.equal(iface?.privacyPolicyURL, 'https://myplan-mcp-server.sakooapps.ir/privacy');
+    assert.equal(iface?.termsOfServiceURL, 'https://myplan-mcp-server.sakooapps.ir/terms');
+    assert.equal(iface?.supportURL, 'https://myplan-mcp-server.sakooapps.ir/support');
     const iconPaths = [iface?.logo, iface?.logoDark, iface?.composerIcon, iface?.composerIconDark];
     assert.equal(new Set(iconPaths).size, 4, 'All 4 icon fields must reference distinct asset files');
     for (const iconPath of iconPaths) {
@@ -450,8 +476,74 @@ with zipfile.ZipFile(sys.argv[1], 'r') as zf:
     for (const [entry, text] of Object.entries(parsed.texts)) {
       assert.ok(!text.includes(VERIFIED_FIREBASE_PROJECT_ID), `${entry} leaked project ID`);
       assert.ok(!text.includes(VERIFIED_FIRESTORE_DATABASE_ID), `${entry} leaked DB ID`);
-      assert.ok(!text.includes('poorya2293@gmail.com'), `${entry} leaked developer email`);
+      assert.ok(!text.includes('myplan-mcp.example.com'), `${entry} contains placeholder domain`);
+      assert.ok(!/\[(LEGAL_ENTITY_NAME|SUPPORT_CONTACT_EMAIL|PRIVACY_CONTACT_EMAIL|PRODUCTION_BASE_URL|EFFECTIVE_DATE|REGISTERED_ADDRESS|JURISDICTION)\]/.test(text), `${entry} contains unresolved placeholder`);
       assert.ok(!/BEGIN [A-Z ]*PRIVATE KEY/.test(text), `${entry} leaked private key`);
     }
+  });
+
+  it('rejects placeholder domains, bracketed placeholders, origin mismatches, non-mixed auth, and missing legal pages in package-submission.mjs', async () => {
+    const packagerPath = new URL('../scripts/package-submission.mjs', import.meta.url).href;
+    const { SUBMISSION_ALLOWLIST, validateSubmissionEntries } = (await import(
+      packagerPath
+    )) as {
+      SUBMISSION_ALLOWLIST: string[];
+      validateSubmissionEntries: (byPath: Map<string, Buffer>) => { warnings: string[] };
+    };
+
+    const loadBase = () => {
+      const map = new Map<string, Buffer>();
+      for (const rel of SUBMISSION_ALLOWLIST) {
+        map.set(rel, fs.readFileSync(path.join(PROJECT_ROOT, rel)));
+      }
+      return map;
+    };
+
+    // Valid baseline passes and emits legal-review warnings for omitted postal address / counsel review
+    const baseline = validateSubmissionEntries(loadBase());
+    assert.ok(baseline.warnings.length >= 2);
+    assert.ok(baseline.warnings.some((w) => /postal\/mailing address/i.test(w)));
+
+    // 1. Placeholder domain in mcp.json rejected
+    const badDomain = loadBase();
+    badDomain.set(
+      'mcp.json',
+      Buffer.from(badDomain.get('mcp.json')!.toString('utf8').replaceAll('myplan-mcp-server.sakooapps.ir', 'myplan-mcp.example.com')),
+    );
+    assert.throws(() => validateSubmissionEntries(badDomain), /example\.com|placeholder/i);
+
+    // 2. Bracketed placeholder in public/privacy.html rejected
+    const badPlaceholder = loadBase();
+    badPlaceholder.set(
+      'public/privacy.html',
+      Buffer.from(badPlaceholder.get('public/privacy.html')!.toString('utf8') + '<p>[LEGAL_ENTITY_NAME]</p>'),
+    );
+    assert.throws(() => validateSubmissionEntries(badPlaceholder), /\[LEGAL_ENTITY_NAME\]/);
+
+    // 3. Domain mismatch between plugin.json and mcp.json rejected
+    const badOrigin = loadBase();
+    badOrigin.set(
+      'plugin.json',
+      Buffer.from(
+        badOrigin
+          .get('plugin.json')!
+          .toString('utf8')
+          .replace('"privacyPolicyURL": "https://myplan-mcp-server.sakooapps.ir/privacy"', '"privacyPolicyURL": "https://other.sakooapps.ir/privacy"'),
+      ),
+    );
+    assert.throws(() => validateSubmissionEntries(badOrigin), /origin/i);
+
+    // 4. Stale auth.type = "oauth" rejected
+    const badAuth = loadBase();
+    badAuth.set(
+      'mcp.json',
+      Buffer.from(badAuth.get('mcp.json')!.toString('utf8').replace('"type": "mixed"', '"type": "oauth"')),
+    );
+    assert.throws(() => validateSubmissionEntries(badAuth), /mixed/);
+
+    // 5. Missing legal page rejected
+    const missingLegal = loadBase();
+    missingLegal.delete('public/terms.html');
+    assert.throws(() => validateSubmissionEntries(missingLegal), /public\/terms\.html/);
   });
 });
