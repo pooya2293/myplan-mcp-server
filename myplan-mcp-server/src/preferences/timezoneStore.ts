@@ -13,6 +13,12 @@ export function isValidIanaTimezone(value: string): boolean {
   }
 }
 
+export interface TimezoneStoreLike {
+  get(uid: string): Promise<string>;
+  set(uid: string, timeZone: string): Promise<string>;
+  hasExplicit(uid: string): Promise<boolean>;
+}
+
 /**
  * Per-user explicit IANA timezone preference store managed server-side by the MCP server.
  *
@@ -22,8 +28,11 @@ export function isValidIanaTimezone(value: string): boolean {
  *   - We never guess timezone from `settings/main.locationName`.
  *   - Initial default is `Asia/Tehran`; users can explicitly update it to any valid IANA zone
  *     via `set_user_timezone`.
+ *
+ * In-memory implementation is used for local dev (when FIREBASE_PROJECT_ID is unset) and tests.
+ * Production uses `FirestoreUserTimezoneStore`.
  */
-export class UserTimezoneStore {
+export class UserTimezoneStore implements TimezoneStoreLike {
   private readonly zonesByUid = new Map<string, string>();
 
   constructor(private readonly defaultTimezone: string = DEFAULT_USER_TIMEZONE) {
@@ -32,14 +41,14 @@ export class UserTimezoneStore {
     }
   }
 
-  get(uid: string): string {
+  async get(uid: string): Promise<string> {
     if (!uid || uid.trim().length === 0) {
       return this.defaultTimezone;
     }
     return this.zonesByUid.get(uid) ?? this.defaultTimezone;
   }
 
-  set(uid: string, timeZone: string): string {
+  async set(uid: string, timeZone: string): Promise<string> {
     if (!uid || uid.trim().length === 0) {
       throw new Error('Authenticated Firebase UID is required to set user timezone.');
     }
@@ -51,7 +60,7 @@ export class UserTimezoneStore {
     return trimmed;
   }
 
-  hasExplicit(uid: string): boolean {
+  async hasExplicit(uid: string): Promise<boolean> {
     return this.zonesByUid.has(uid);
   }
 }

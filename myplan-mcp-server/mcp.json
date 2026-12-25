@@ -1,0 +1,25 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "myplan": {
+      "type": "streamable-http",
+      "url": "https://myplan-mcp.example.com/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://myplan-mcp.example.com/oauth/authorize",
+            "tokenUrl": "https://myplan-mcp.example.com/oauth/token",
+            "registrationUrl": "https://myplan-mcp.example.com/oauth/register",
+            "resource": "https://myplan-mcp.example.com/mcp",
+            "baseScopes": ["openid", "email"],
+            "defaultScopes": ["myplan:read", "myplan:write"],
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}

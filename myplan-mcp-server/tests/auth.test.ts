@@ -14,9 +14,14 @@ import {
 } from '../src/auth/firestoreTokenStore.js';
 import {
   GoogleFirebaseIdentityVerifier,
+  GOOGLE_JWKS_URI,
   IdentityVerificationError,
 } from '../src/auth/googleVerifier.js';
 import { OAuthError, OAuthService } from '../src/auth/oauthService.js';
+import {
+  FirestoreRateLimitStore,
+  RATE_LIMIT_COLLECTION,
+} from '../src/auth/rateLimiter.js';
 import { renderGoogleSignInPage } from '../src/auth/signInPage.js';
 import { OAuthTokenStore, computePkceS256Challenge } from '../src/auth/tokenStore.js';
 import { loadConfig } from '../src/config/env.js';
@@ -183,31 +188,109 @@ function createFakeFirebaseAuth(users: MockFirebaseUser[]) {
   };
 }
 
+interface TestSigningKey {
+  kid: string;
+  privateKey: crypto.KeyObject;
+  publicJwk: Record<string, unknown>;
+}
+
+function generateTestSigningKey(kid: string): TestSigningKey {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const jwk = publicKey.export({ format: 'jwk' }) as Record<string, unknown>;
+  return {
+    kid,
+    privateKey,
+    publicJwk: { ...jwk, kid, alg: 'RS256', use: 'sig' },
+  };
+}
+
+const DEFAULT_TEST_GOOGLE_KEY = generateTestSigningKey('test-google-kid-1');
+
+function signTestJwt(
+  claims: Record<string, unknown>,
+  key: TestSigningKey = DEFAULT_TEST_GOOGLE_KEY,
+  headerOverrides: Record<string, unknown> = {},
+): string {
+  const header = { alg: 'RS256', typ: 'JWT', kid: key.kid, ...headerOverrides };
+  const headerB64 = Buffer.from(JSON.stringify(header), 'utf8').toString('base64url');
+  const payloadB64 = Buffer.from(JSON.stringify(claims), 'utf8').toString('base64url');
+  const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, 'utf8');
+  const signature = crypto.sign('RSA-SHA256', signingInput, key.privateKey).toString('base64url');
+  return `${headerB64}.${payloadB64}.${signature}`;
+}
+
 async function withMockedGoogleFetch<T>(
   claims: {
     aud: string;
     iss: string;
+    sub?: string;
     email: string;
     email_verified: boolean | string;
     name?: string;
-    exp?: string;
+    exp?: number | string;
+    nbf?: number;
+    iat?: number;
   },
-  fn: () => Promise<T>,
+  fn: (stats: { jwksFetches: number }) => Promise<T>,
+  options?: {
+    signingKey?: TestSigningKey;
+    jwksKeys?: TestSigningKey[];
+    jwksResolver?: (fetchCount: number) => TestSigningKey[];
+    headerOverrides?: Record<string, unknown>;
+    rawIdToken?: string;
+    tamperSignature?: boolean;
+  },
 ): Promise<T> {
   const originalFetch = globalThis.fetch;
+  const key = options?.signingKey ?? DEFAULT_TEST_GOOGLE_KEY;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const jwtClaims: Record<string, unknown> = {
+    sub: 'google-sub-123456',
+    iat: nowSec - 10,
+    ...claims,
+    exp:
+      claims.exp === undefined
+        ? nowSec + 3600
+        : typeof claims.exp === 'string'
+          ? Number(claims.exp)
+          : claims.exp,
+  };
+
+  let idToken = options?.rawIdToken ?? signTestJwt(jwtClaims, key, options?.headerOverrides);
+  if (options?.tamperSignature) {
+    const parts = idToken.split('.');
+    const sigChar = parts[2]!.startsWith('A') ? 'B' : 'A';
+    idToken = `${parts[0]}.${parts[1]}.${sigChar}${parts[2]!.slice(1)}`;
+  }
+
+  const stats = { jwksFetches: 0 };
+
   globalThis.fetch = (async (input: string | URL | Request) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (url === 'https://oauth2.googleapis.com/token') {
-      return new Response(JSON.stringify({ id_token: 'mock-id-token' }), { status: 200 });
+      return new Response(JSON.stringify({ id_token: idToken }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
     }
-    if (url.startsWith('https://oauth2.googleapis.com/tokeninfo?id_token=')) {
-      return new Response(JSON.stringify(claims), { status: 200 });
+    if (url === GOOGLE_JWKS_URI) {
+      stats.jwksFetches += 1;
+      const activeKeys = options?.jwksResolver
+        ? options.jwksResolver(stats.jwksFetches)
+        : (options?.jwksKeys ?? [DEFAULT_TEST_GOOGLE_KEY]);
+      return new Response(JSON.stringify({ keys: activeKeys.map((k) => k.publicJwk) }), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'public, max-age=3600',
+        },
+      });
     }
     return originalFetch(input);
   }) as typeof fetch;
 
   try {
-    return await fn();
+    return await fn(stats);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -344,26 +427,76 @@ describe('OAuth 2.1 Authentication & Token Lifecycle', () => {
     );
   });
 
-  it('allows only the exact MCP Inspector callback over HTTP in production while preserving HTTPS allowlist rules', async () => {
-    const prodConfig = loadConfig({
+  it('forbids MCP Inspector HTTP callback in production and gates it behind OAUTH_ENABLE_DEV_CALLBACKS outside production', async () => {
+    // Valid production baseline config rejects loopback HTTP dev callbacks by default.
+    const defaultProdConfig = loadConfig({
       NODE_ENV: 'production',
       PORT: '8080',
       PUBLIC_BASE_URL: 'https://myplan-mcp.example.com',
+      FIREBASE_PROJECT_ID: 'gen-lang-client-0244131360',
+      FIRESTORE_DATABASE_ID: 'ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307',
+      GOOGLE_OAUTH_CLIENT_ID: 'google-client-id.apps.googleusercontent.com',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'test-only-placeholder-secret',
+      TOKEN_SIGNING_SECRET: '0123456789abcdef0123456789abcdef',
       OAUTH_ENABLE_DCR: 'true',
       OAUTH_ALLOWED_REDIRECT_PREFIXES:
         'https://chatgpt.com/connector_platform_oauth_redirect,https://chat.openai.com/aip/',
     });
-    const prodOAuth = new OAuthService(prodConfig, new OAuthTokenStore(), null);
+    const defaultProdOAuth = new OAuthService(defaultProdConfig, new OAuthTokenStore(), null);
+    assert.equal(
+      defaultProdOAuth.isRedirectUriAllowed('http://127.0.0.1:6274/oauth/callback'),
+      false,
+    );
+    await assert.rejects(() =>
+      defaultProdOAuth.registerDynamicClient({
+        client_name: 'MCP Inspector',
+        redirect_uris: ['http://127.0.0.1:6274/oauth/callback'],
+      }),
+    );
 
-    // Exact MCP Inspector callback allowed in production
-    assert.equal(prodOAuth.isRedirectUriAllowed('http://127.0.0.1:6274/oauth/callback'), true);
-    const inspectorClient = await prodOAuth.registerDynamicClient({
+    // Enabling dev callbacks in production MUST fail startup config validation.
+    assert.throws(() =>
+      loadConfig({
+        NODE_ENV: 'production',
+        PORT: '8080',
+        PUBLIC_BASE_URL: 'https://myplan-mcp.example.com',
+        FIREBASE_PROJECT_ID: 'gen-lang-client-0244131360',
+        FIRESTORE_DATABASE_ID: 'ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307',
+        GOOGLE_OAUTH_CLIENT_ID: 'google-client-id.apps.googleusercontent.com',
+        GOOGLE_OAUTH_CLIENT_SECRET: 'test-only-placeholder-secret',
+        TOKEN_SIGNING_SECRET: '0123456789abcdef0123456789abcdef',
+        OAUTH_ENABLE_DEV_CALLBACKS: 'true',
+      }),
+    );
+
+    // Explicit opt-in outside production enables ONLY the exact configured dev callback URI.
+    const devOptInConfig = loadConfig({
+      NODE_ENV: 'development',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://myplan-mcp.example.com',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ENABLE_DEV_CALLBACKS: 'true',
+      OAUTH_ALLOWED_REDIRECT_URIS: 'https://exact.example.com/oauth/callback',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES:
+        'https://chatgpt.com/connector_platform_oauth_redirect,https://chat.openai.com/aip/',
+    });
+    const devOptInOAuth = new OAuthService(devOptInConfig, new OAuthTokenStore(), null);
+
+    assert.equal(devOptInOAuth.isRedirectUriAllowed('http://127.0.0.1:6274/oauth/callback'), true);
+    const inspectorClient = await devOptInOAuth.registerDynamicClient({
       client_name: 'MCP Inspector',
       redirect_uris: ['http://127.0.0.1:6274/oauth/callback'],
     });
     assert.deepEqual(inspectorClient.redirect_uris, ['http://127.0.0.1:6274/oauth/callback']);
 
-    // Other HTTP URLs, localhost, ports, paths, queries, and fragments rejected in production
+    // Exact HTTPS allowlist entry works, subpaths/queries/fragments do NOT
+    assert.equal(
+      devOptInOAuth.isRedirectUriAllowed('https://exact.example.com/oauth/callback'),
+      true,
+    );
+
+    // Reject HTTP spoofing, localhost, wrong port, queries, fragments, userinfo, traversal,
+    // encoded separators, and prefix-boundary bypasses.
     for (const rejected of [
       'http://127.0.0.1:6274/oauth/callback/',
       'http://127.0.0.1:6274/oauth/callback?extra=1',
@@ -373,16 +506,34 @@ describe('OAuth 2.1 Authentication & Token Lifecycle', () => {
       'http://localhost:6274/oauth/callback',
       'http://evil.example.com/oauth/callback',
       'https://evil.example.com/connector_platform_oauth_redirect',
+      'https://exact.example.com/oauth/callback/extra',
+      'https://exact.example.com/oauth/callback?foo=bar',
+      'https://exact.example.com/oauth/callback#hash',
+      'https://chatgpt.com/connector_platform_oauth_redirect_evil/cb',
+      'https://chatgpt.com/connector_platform_oauth_redirect/../evil',
+      'https://chatgpt.com/connector_platform_oauth_redirect/%2e%2e/evil',
+      'https://chatgpt.com/connector_platform_oauth_redirect/%2fevil',
+      'https://chatgpt.com/connector_platform_oauth_redirect\\evil',
+      'https://user:pass@chatgpt.com/connector_platform_oauth_redirect/test',
+      'https://chatgpt.com:8443/connector_platform_oauth_redirect/test',
+      'https://chat.openai.com/aip-evil/oauth/callback',
     ]) {
-      assert.equal(prodOAuth.isRedirectUriAllowed(rejected), false, `Expected rejected: ${rejected}`);
+      assert.equal(
+        devOptInOAuth.isRedirectUriAllowed(rejected),
+        false,
+        `Expected rejected: ${rejected}`,
+      );
     }
 
-    // Existing allowed HTTPS redirects remain permitted
+    // Legacy allowed HTTPS path-segment prefixes remain permitted during migration
     assert.equal(
-      prodOAuth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect/test'),
+      devOptInOAuth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect/test'),
       true,
     );
-    assert.equal(prodOAuth.isRedirectUriAllowed('https://chat.openai.com/aip/g-123/oauth/callback'), true);
+    assert.equal(
+      devOptInOAuth.isRedirectUriAllowed('https://chat.openai.com/aip/g-123/oauth/callback'),
+      true,
+    );
   });
 
   it('immediately invalidates tokens on explicit revocation', async () => {
@@ -692,5 +843,266 @@ describe('Google Sign-In Only Verification & Durable Persistence', () => {
     const serialized = JSON.stringify([...db.docs.entries()]);
     assert.ok(!serialized.includes(rotatedAlice.access_token));
     assert.ok(!serialized.includes(rotatedAlice.refresh_token));
+  });
+});
+
+describe('Stage 3 OAuth Hardening: Resource Binding, DCR Cap, JWKS & Rate Limiting', () => {
+  it('binds authorization codes, access tokens, and refresh tokens strictly to the canonical MCP resource (RFC 8707)', async () => {
+    const { oauth } = createTestOAuth();
+    const canonical = oauth.getCanonicalResourceUri();
+    assert.equal(canonical, 'https://mcp.example.test/mcp');
+    assert.equal(oauth.getProtectedResourceMetadata().resource, canonical);
+
+    const client = await oauth.registerDynamicClient({
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/res'],
+    });
+    const pkceVerifier = crypto.randomBytes(32).toString('base64url');
+    const challenge = computePkceS256Challenge(pkceVerifier);
+
+    // Reject invalid/mismatched resource parameters on authorize
+    for (const badResource of [
+      'https://other.example.test/mcp',
+      'https://mcp.example.test/other',
+      'https://mcp.example.test/mcp?x=1',
+      'https://mcp.example.test/mcp#frag',
+      'https://user:pass@mcp.example.test/mcp',
+      'not-a-url',
+    ]) {
+      await assert.rejects(
+        () =>
+          oauth.validateAuthorizeRequest({
+            response_type: 'code',
+            client_id: client.client_id,
+            redirect_uri: client.redirect_uris[0]!,
+            state: 'valid-state-1234',
+            code_challenge: challenge,
+            code_challenge_method: 'S256',
+            resource: badResource,
+          }),
+        (err: unknown) => err instanceof OAuthError && err.oauthError === 'invalid_target',
+      );
+    }
+
+    // Issue code bound to canonical resource, reject mismatching token exchange resource
+    const code1 = await oauth.issueAuthorizationCode({
+      clientId: client.client_id,
+      redirectUri: client.redirect_uris[0]!,
+      codeChallenge: challenge,
+      scopes: ['myplan:read'],
+      firebaseUid: 'uid-alice',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+      resource: canonical,
+    });
+    await assert.rejects(
+      () =>
+        oauth.exchangeAuthorizationCode({
+          code: code1,
+          client_id: client.client_id,
+          redirect_uri: client.redirect_uris[0]!,
+          code_verifier: pkceVerifier,
+          resource: 'https://other.example.test/mcp',
+        }),
+      (err: unknown) => err instanceof OAuthError && err.oauthError === 'invalid_target',
+    );
+
+    // Fresh code -> valid token pair -> verify wrong resource audience rejected on validate & refresh
+    const code2 = await oauth.issueAuthorizationCode({
+      clientId: client.client_id,
+      redirectUri: client.redirect_uris[0]!,
+      codeChallenge: challenge,
+      scopes: ['myplan:read'],
+      firebaseUid: 'uid-alice',
+      email: 'alice@example.com',
+      displayName: 'Alice',
+    });
+    const pair = await oauth.exchangeAuthorizationCode({
+      code: code2,
+      client_id: client.client_id,
+      redirect_uri: client.redirect_uris[0]!,
+      code_verifier: pkceVerifier,
+    });
+
+    assert.equal((await oauth.validateAccessToken(pair.access_token, canonical))?.resource, canonical);
+    assert.equal(await oauth.validateAccessToken(pair.access_token, 'https://other.example.test/mcp'), null);
+
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken({
+          refresh_token: pair.refresh_token,
+          client_id: client.client_id,
+          resource: 'https://other.example.test/mcp',
+        }),
+      (err: unknown) => err instanceof OAuthError && err.oauthError === 'invalid_target',
+    );
+  });
+
+  it('enforces OAUTH_MAX_CLIENTS cap on dynamic client registration', async () => {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://mcp.example.test',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_MAX_CLIENTS: '2',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+    });
+    const oauth = new OAuthService(config, new OAuthTokenStore(), null);
+    await oauth.registerDynamicClient({
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/c1'],
+    });
+    await oauth.registerDynamicClient({
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/c2'],
+    });
+    await assert.rejects(
+      () =>
+        oauth.registerDynamicClient({
+          redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/c3'],
+        }),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.statusCode === 429 &&
+        err.oauthError === 'temporarily_unavailable',
+    );
+  });
+
+  it('verifies RS256 Google ID tokens via JWKS, rejects tampering/alg:none/wrong claims, and handles key rotation', async () => {
+    const config = createTestConfig();
+    const fakeFirebase = createFakeFirebaseAuth([
+      { uid: 'uid-alice', email: 'alice@gmail.com', displayName: 'Alice' },
+    ]);
+    const verifier = new GoogleFirebaseIdentityVerifier(config, fakeFirebase.auth);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const baseClaims = {
+      aud: config.googleOAuthClientId!,
+      iss: 'https://accounts.google.com',
+      sub: 'sub-alice',
+      email: 'alice@gmail.com',
+      email_verified: true,
+      exp: nowSec + 300,
+    };
+
+    // Valid token fetches JWKS once and caches it for subsequent tokens with the same kid
+    await withMockedGoogleFetch(baseClaims, async (stats) => {
+      const first = await verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+        'code-1',
+        'https://mcp.example.test/oauth/google/callback',
+      );
+      const second = await verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+        'code-2',
+        'https://mcp.example.test/oauth/google/callback',
+      );
+      assert.equal(first.firebaseUid, 'uid-alice');
+      assert.equal(second.firebaseUid, 'uid-alice');
+      assert.equal(stats.jwksFetches, 1);
+    });
+
+    // Tampered signature rejected
+    await assert.rejects(
+      () =>
+        withMockedGoogleFetch(
+          baseClaims,
+          () =>
+            verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+              'code-tampered',
+              'https://mcp.example.test/oauth/google/callback',
+            ),
+          { tamperSignature: true },
+        ),
+      (err: unknown) => err instanceof IdentityVerificationError && err.code === 'invalid_google_token',
+    );
+
+    // alg: none rejected
+    await assert.rejects(
+      () =>
+        withMockedGoogleFetch(
+          baseClaims,
+          () =>
+            verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+              'code-none',
+              'https://mcp.example.test/oauth/google/callback',
+            ),
+          { headerOverrides: { alg: 'none' } },
+        ),
+      (err: unknown) => err instanceof IdentityVerificationError && err.code === 'invalid_google_token',
+    );
+
+    // Wrong aud / iss / expired / future nbf rejected
+    for (const badClaims of [
+      { ...baseClaims, aud: 'wrong-client-id' },
+      { ...baseClaims, iss: 'https://evil.example.com' },
+      { ...baseClaims, exp: nowSec - 120 },
+      { ...baseClaims, nbf: nowSec + 300 },
+      { ...baseClaims, sub: '' },
+    ]) {
+      await assert.rejects(
+        () =>
+          withMockedGoogleFetch(badClaims, () =>
+            verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+              'code-bad-claim',
+              'https://mcp.example.test/oauth/google/callback',
+            ),
+          ),
+        (err: unknown) =>
+          err instanceof IdentityVerificationError && err.code === 'invalid_google_token',
+      );
+    }
+
+    // Key rotation: unknown kid triggers a single JWKS refresh and succeeds with new key
+    const rotatedKey = generateTestSigningKey('test-google-kid-rotated');
+    await withMockedGoogleFetch(
+      baseClaims,
+      async (stats) => {
+        const res = await verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+          'code-rotated',
+          'https://mcp.example.test/oauth/google/callback',
+        );
+        assert.equal(res.firebaseUid, 'uid-alice');
+        assert.equal(stats.jwksFetches, 1);
+      },
+      { signingKey: rotatedKey, jwksKeys: [DEFAULT_TEST_GOOGLE_KEY, rotatedKey] },
+    );
+
+    // Unknown kid absent even after refresh is rejected
+    const strangerKey = generateTestSigningKey('unknown-stranger-kid');
+    await assert.rejects(
+      () =>
+        withMockedGoogleFetch(
+          baseClaims,
+          () =>
+            verifier.exchangeGoogleCodeAndResolveFirebaseUid(
+              'code-unknown-kid',
+              'https://mcp.example.test/oauth/google/callback',
+            ),
+          { signingKey: strangerKey, jwksKeys: [DEFAULT_TEST_GOOGLE_KEY, rotatedKey] },
+        ),
+      (err: unknown) => err instanceof IdentityVerificationError && err.code === 'invalid_google_token',
+    );
+  });
+
+  it('enforces multi-instance fixed-window rate limits in FirestoreRateLimitStore without storing raw IPs', async () => {
+    const db = new FakePersistentFirestore();
+    const storeA = new FirestoreRateLimitStore(db);
+    const storeB = new FirestoreRateLimitStore(db);
+
+    const r1 = await storeA.consume('register', 'ip:203.0.113.42', 2, 60);
+    const r2 = await storeB.consume('register', 'ip:203.0.113.42', 2, 60);
+    const r3 = await storeA.consume('register', 'ip:203.0.113.42', 2, 60);
+    const otherIp = await storeA.consume('register', 'ip:198.51.100.7', 2, 60);
+
+    assert.equal(r1.allowed, true);
+    assert.equal(r1.remaining, 1);
+    assert.equal(r2.allowed, true);
+    assert.equal(r2.remaining, 0);
+    assert.equal(r3.allowed, false);
+    assert.ok(r3.retryAfterSeconds >= 1);
+    assert.equal(otherIp.allowed, true);
+
+    assert.ok(db.collectionsAccessed.has(RATE_LIMIT_COLLECTION));
+    const serialized = JSON.stringify([...db.docs.entries()]);
+    assert.ok(!serialized.includes('203.0.113.42'));
+    assert.ok(!serialized.includes('198.51.100.7'));
+
+    await storeA.purgeExpired(Date.now() + 120_000);
+    assert.equal(db.docs.size, 0);
   });
 });

@@ -18,7 +18,8 @@ export function extractBearerToken(authHeader: string | undefined): string | nul
 }
 
 export function requireBearerAuth(oauth: OAuthService, config: ServerConfig) {
-  const resourceMetadataUrl = `${config.publicBaseUrl}/.well-known/oauth-protected-resource`;
+  const resourceMetadataUrl = `${config.publicBaseUrl}/.well-known/oauth-protected-resource/mcp`;
+  const expectedResource = oauth.getCanonicalResourceUri();
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const token = extractBearerToken(req.headers.authorization);
     if (!token) {
@@ -34,7 +35,7 @@ export function requireBearerAuth(oauth: OAuthService, config: ServerConfig) {
     }
 
     try {
-      const user = await oauth.validateAccessToken(token);
+      const user = await oauth.validateAccessToken(token, expectedResource);
       if (!user) {
         res.setHeader(
           'WWW-Authenticate',
@@ -42,7 +43,7 @@ export function requireBearerAuth(oauth: OAuthService, config: ServerConfig) {
         );
         res.status(401).json({
           error: 'invalid_token',
-          error_description: 'Access token is invalid, expired, or revoked.',
+          error_description: 'Access token is invalid, expired, revoked, or issued for another resource.',
         });
         return;
       }

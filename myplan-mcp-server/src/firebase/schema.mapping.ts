@@ -225,20 +225,45 @@ export const MYPLAN_SCHEMA_MAPPING: MyPlanSchemaMapping = {
 export class SchemaNotConfiguredError extends Error {
   public readonly code = 'SCHEMA_NOT_CONFIGURED';
 
-  constructor(operation: string) {
+  constructor(operation: string, reason: 'mapping_disabled' | 'env_unverified' = 'env_unverified') {
     super(
-      `Cannot execute Firestore operation "${operation}": MyPlan schema mapping is disabled ` +
-        '(configured=false). Complete verification before enabling production Firestore access.',
+      reason === 'mapping_disabled'
+        ? `Cannot execute Firestore operation "${operation}": MyPlan schema mapping is disabled. ` +
+          'Complete schema mapping inspection before enabling Firestore access.'
+        : `Cannot execute Firestore operation "${operation}": MYPLAN_SCHEMA_VERIFIED is false. ` +
+          'Confirm the target Firebase project and named Firestore database mapping, then set ' +
+          'MYPLAN_SCHEMA_VERIFIED=true in runtime configuration to enable Firestore operations.',
     );
     this.name = 'SchemaNotConfiguredError';
   }
 }
 
+export function isSchemaVerificationActive(
+  schemaVerified: boolean,
+  mapping: MyPlanSchemaMapping = MYPLAN_SCHEMA_MAPPING,
+): boolean {
+  return mapping.configured && schemaVerified === true;
+}
+
+export function createRuntimeSchemaMapping(
+  schemaVerified: boolean,
+  base: MyPlanSchemaMapping = MYPLAN_SCHEMA_MAPPING,
+): MyPlanSchemaMapping {
+  return {
+    ...base,
+    configured: isSchemaVerificationActive(schemaVerified, base),
+  };
+}
+
 export function assertSchemaConfigured(
   operation: string,
   mapping: MyPlanSchemaMapping = MYPLAN_SCHEMA_MAPPING,
+  schemaVerified?: boolean,
 ): void {
   if (!mapping.configured) {
-    throw new SchemaNotConfiguredError(operation);
+    throw new SchemaNotConfiguredError(operation, 'mapping_disabled');
+  }
+  if (schemaVerified === false) {
+    throw new SchemaNotConfiguredError(operation, 'env_unverified');
   }
 }

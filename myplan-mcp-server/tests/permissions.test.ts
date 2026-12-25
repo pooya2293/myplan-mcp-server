@@ -59,6 +59,7 @@ function createFixture() {
       clientId: 'client-1',
       tokenId: 'tok-1',
       familyId: 'fam-1',
+      linkId: 'lnk-1',
     },
     deps: { repository: repo, confirmations, idempotency, timezones },
   };
@@ -136,7 +137,7 @@ describe('Server-Enforced 3-Tier Permissions & Confirmations', () => {
     );
 
     // Approve as different user must fail
-    assert.throws(() => confirmations.approve(challengeId, 'uid-bob'));
+    await assert.rejects(() => confirmations.approve(challengeId, 'uid-bob'));
 
     // Re-issue challenge cleanly after rejected attempt and approve as owning user
     let secondChallengeId = '';
@@ -150,7 +151,7 @@ describe('Server-Enforced 3-Tier Permissions & Confirmations', () => {
         return false;
       },
     );
-    confirmations.approve(secondChallengeId, 'uid-alice');
+    await confirmations.approve(secondChallengeId, 'uid-alice');
 
     // Payload tampering with an approved confirmation ID must fail
     await assert.rejects(
@@ -178,7 +179,7 @@ describe('Server-Enforced 3-Tier Permissions & Confirmations', () => {
         return false;
       },
     );
-    confirmations.approve(approvedId, 'uid-alice');
+    await confirmations.approve(approvedId, 'uid-alice');
 
     const executed = await runCreateDailyPlan(
       { ...baseInput, confirmationId: approvedId },
@@ -198,6 +199,21 @@ describe('Server-Enforced 3-Tier Permissions & Confirmations', () => {
             activityId: 'act-1',
             status: 'cancelled',
             idempotencyKey: 'cancel-act-001',
+          },
+          aliceWriteCtx,
+        ),
+      (err: unknown) => err instanceof ZodError,
+    );
+
+    // confirmationId was removed from update_activity and must be rejected by strict schema
+    await assert.rejects(
+      () =>
+        runUpdateActivity(
+          {
+            activityId: 'act-1',
+            title: 'Updated title',
+            confirmationId: 'cfm_unused_token_value_123456789012345678901234',
+            idempotencyKey: 'update-unused-confirm-1',
           },
           aliceWriteCtx,
         ),
@@ -226,9 +242,9 @@ describe('Server-Enforced 3-Tier Permissions & Confirmations', () => {
     );
 
     // Cross-user approval must fail
-    assert.throws(() => confirmations.approve(confirmationId, 'uid-bob'));
+    await assert.rejects(() => confirmations.approve(confirmationId, 'uid-bob'));
 
-    confirmations.approve(confirmationId, 'uid-alice');
+    await confirmations.approve(confirmationId, 'uid-alice');
     const result = await runDeleteActivity({ ...input, confirmationId }, aliceWriteCtx);
     assert.equal(result.permissionCategory, 'HIGH_IMPACT');
     assert.equal(result.deletedActivityId, 'act-1');

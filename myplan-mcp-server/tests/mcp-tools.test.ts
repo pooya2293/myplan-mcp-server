@@ -8,14 +8,19 @@ import { loadConfig } from '../src/config/env.js';
 import { ConfirmationStore } from '../src/permissions/confirmationStore.js';
 import { UserTimezoneStore } from '../src/preferences/timezoneStore.js';
 import { createApp } from '../src/server/createApp.js';
+import { TOOL_OUTPUT_SCHEMAS } from '../src/tools/outputSchemas.js';
 import { IdempotencyStore } from '../src/validation/idempotency.js';
 import { FakeMyPlanRepository } from './helpers/fakeRepository.js';
 
 let server: Server;
 let baseUrl = '';
 let accessToken = '';
+let bobAccessToken = '';
 let refreshToken = '';
 let testClientId = '';
+let confirmations: ConfirmationStore;
+
+type ToolName = keyof typeof TOOL_OUTPUT_SCHEMAS;
 
 async function mcpRpc(method: string, params: Record<string, unknown>, token?: string) {
   const headers: Record<string, string> = {
@@ -53,6 +58,7 @@ function parseToolEnvelope(rpcResult: Record<string, unknown> | null) {
   const result = rpcResult?.['result'] as {
     isError?: boolean;
     content?: Array<{ text: string }>;
+    structuredContent?: Record<string, unknown>;
   };
   const envelope = JSON.parse(result.content![0]!.text) as {
     ok: boolean;
@@ -60,9 +66,23 @@ function parseToolEnvelope(rpcResult: Record<string, unknown> | null) {
     permissionCategory: string;
     deduplicated?: boolean;
     data?: Record<string, unknown>;
-    error?: { code: string; message: string };
+    error?: { code: string; message: string; details?: Record<string, unknown> };
   };
-  return { isError: Boolean(result.isError), envelope };
+  return {
+    isError: Boolean(result.isError),
+    envelope,
+    structuredContent: result.structuredContent,
+  };
+}
+
+function assertValidToolOutput(
+  toolName: ToolName,
+  parsed: ReturnType<typeof parseToolEnvelope>,
+) {
+  assert.equal(parsed.isError, false, `Expected ${toolName} to succeed`);
+  assert.ok(parsed.structuredContent, `Expected ${toolName} to return structuredContent`);
+  assert.deepEqual(parsed.structuredContent, parsed.envelope);
+  TOOL_OUTPUT_SCHEMAS[toolName].parse(parsed.structuredContent);
 }
 
 describe('Streamable HTTP MCP Server End-to-End', () => {
@@ -119,6 +139,7 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       ],
     );
 
+    confirmations = new ConfirmationStore(300, config.publicBaseUrl);
     const store = new OAuthTokenStore();
     const oauth = new OAuthService(config, store, null);
     const app = createApp({
@@ -126,7 +147,7 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       oauth,
       tools: {
         repository: repo,
-        confirmations: new ConfirmationStore(300),
+        confirmations,
         idempotency: new IdempotencyStore(300),
         timezones: new UserTimezoneStore(),
       },
@@ -147,39 +168,70 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/e2e'],
     });
     testClientId = client.client_id;
-    const verifier = crypto.randomBytes(32).toString('base64url');
-    const code = await oauth.issueAuthorizationCode({
+
+    const aliceVerifier = crypto.randomBytes(32).toString('base64url');
+    const aliceCode = await oauth.issueAuthorizationCode({
       clientId: client.client_id,
       redirectUri: client.redirect_uris[0]!,
-      codeChallenge: computePkceS256Challenge(verifier),
+      codeChallenge: computePkceS256Challenge(aliceVerifier),
       scopes: ['myplan:read', 'myplan:write'],
       firebaseUid: 'uid-alice',
       email: 'alice@example.com',
       displayName: 'Alice',
     });
-    const pair = await oauth.exchangeAuthorizationCode({
-      code,
+    const alicePair = await oauth.exchangeAuthorizationCode({
+      code: aliceCode,
       client_id: client.client_id,
       redirect_uri: client.redirect_uris[0]!,
-      code_verifier: verifier,
+      code_verifier: aliceVerifier,
     });
-    accessToken = pair.access_token;
-    refreshToken = pair.refresh_token;
+    accessToken = alicePair.access_token;
+    refreshToken = alicePair.refresh_token;
+
+    const bobVerifier = crypto.randomBytes(32).toString('base64url');
+    const bobCode = await oauth.issueAuthorizationCode({
+      clientId: client.client_id,
+      redirectUri: client.redirect_uris[0]!,
+      codeChallenge: computePkceS256Challenge(bobVerifier),
+      scopes: ['myplan:read', 'myplan:write'],
+      firebaseUid: 'uid-bob',
+      email: 'bob@example.com',
+      displayName: 'Bob',
+    });
+    const bobPair = await oauth.exchangeAuthorizationCode({
+      code: bobCode,
+      client_id: client.client_id,
+      redirect_uri: client.redirect_uris[0]!,
+      code_verifier: bobVerifier,
+    });
+    bobAccessToken = bobPair.access_token;
   });
 
   after(async () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  it('serves OAuth 2.1 discovery metadata and rejects unauthenticated /mcp requests', async () => {
+  it('serves OAuth 2.1 and path-scoped protected resource metadata and rejects unauthenticated /mcp requests', async () => {
     const asMeta = await fetch(`${baseUrl}/.well-known/oauth-authorization-server`);
     assert.equal(asMeta.status, 200);
     const asJson = (await asMeta.json()) as { code_challenge_methods_supported: string[] };
     assert.deepEqual(asJson.code_challenge_methods_supported, ['S256']);
 
+    const prMetaRoot = await fetch(`${baseUrl}/.well-known/oauth-protected-resource`);
+    assert.equal(prMetaRoot.status, 200);
+    const prRootJson = (await prMetaRoot.json()) as { resource: string };
+    assert.equal(prRootJson.resource, 'https://mcp.example.test/mcp');
+
+    const prMetaScoped = await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp`);
+    assert.equal(prMetaScoped.status, 200);
+    const prScopedJson = (await prMetaScoped.json()) as { resource: string };
+    assert.equal(prScopedJson.resource, 'https://mcp.example.test/mcp');
+
     const unauth = await mcpRpc('tools/list', {});
     assert.equal(unauth.status, 401);
-    assert.ok(unauth.headers.get('www-authenticate')?.includes('Bearer'));
+    const wwwAuth = unauth.headers.get('www-authenticate') ?? '';
+    assert.ok(wwwAuth.includes('Bearer'));
+    assert.ok(wwwAuth.includes('/.well-known/oauth-protected-resource/mcp'));
   });
 
   it('renders dedicated Google Sign-In page and enforces CSRF cookie on /oauth/google/start', async () => {
@@ -235,56 +287,222 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
     assert.ok(location.includes('prompt=select_account'));
   });
 
-  it('registers and lists all 12 MyPlan MCP tools over Streamable HTTP', async () => {
+  it('registers all 12 tools with exact annotations and JSON outputSchemas', async () => {
     const resp = await mcpRpc('tools/list', {}, accessToken);
     assert.equal(resp.status, 200);
-    const tools = ((resp.json?.['result'] as { tools: Array<{ name: string }> }).tools ?? []).map(
-      (t) => t.name,
-    );
-    const expected = [
-      'get_user_profile',
-      'get_goals',
-      'get_activities',
-      'get_daily_schedule',
-      'get_weekly_schedule',
-      'get_statistics',
-      'find_free_time',
-      'set_user_timezone',
-      'create_activity',
-      'update_activity',
-      'delete_activity',
-      'create_daily_plan',
-    ];
-    for (const name of expected) {
-      assert.ok(tools.includes(name), `Missing registered MCP tool: ${name}`);
+    const toolList = (resp.json?.['result'] as {
+      tools: Array<{
+        name: string;
+        annotations?: {
+          readOnlyHint?: boolean;
+          destructiveHint?: boolean;
+          openWorldHint?: boolean;
+        };
+        outputSchema?: {
+          type?: string;
+          properties?: Record<string, unknown>;
+        };
+      }>;
+    }).tools ?? [];
+
+    const expectedAnnotations: Record<
+      ToolName,
+      { readOnlyHint: boolean; destructiveHint: boolean; openWorldHint: boolean }
+    > = {
+      get_user_profile: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      get_goals: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      get_activities: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      get_daily_schedule: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      get_weekly_schedule: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      get_statistics: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      find_free_time: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+      set_user_timezone: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      create_activity: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      update_activity: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      delete_activity: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      create_daily_plan: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+    };
+
+    const byName = new Map(toolList.map((tool) => [tool.name, tool]));
+    assert.equal(byName.size, 12);
+
+    for (const [name, expected] of Object.entries(expectedAnnotations)) {
+      const tool = byName.get(name);
+      assert.ok(tool, `Missing registered MCP tool: ${name}`);
+      assert.deepEqual(
+        {
+          readOnlyHint: tool.annotations?.readOnlyHint,
+          destructiveHint: tool.annotations?.destructiveHint,
+          openWorldHint: tool.annotations?.openWorldHint,
+        },
+        expected,
+        `Unexpected annotations for ${name}`,
+      );
+      assert.equal(tool.outputSchema?.type, 'object', `Missing object outputSchema for ${name}`);
+      assert.ok(tool.outputSchema?.properties?.['ok'], `Missing ok property in outputSchema for ${name}`);
+      assert.ok(tool.outputSchema?.properties?.['tool'], `Missing tool property in outputSchema for ${name}`);
+      assert.ok(
+        tool.outputSchema?.properties?.['permissionCategory'],
+        `Missing permissionCategory property in outputSchema for ${name}`,
+      );
+      assert.ok(tool.outputSchema?.properties?.['data'], `Missing data property in outputSchema for ${name}`);
     }
   });
 
-  it('executes read tools, finds free time, computes statistics, and creates activities idempotently', async () => {
-    const statsResp = await mcpRpc(
-      'tools/call',
-      {
-        name: 'get_statistics',
-        arguments: { dateFrom: '2026-12-23', dateTo: '2026-12-23' },
-      },
-      accessToken,
+  it('returns schema-valid structuredContent for all 7 read tools and handles empty user results with UID isolation', async () => {
+    // Alice (populated user)
+    const profile = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_user_profile', arguments: {} }, accessToken)).json,
     );
-    const stats = parseToolEnvelope(statsResp.json);
-    assert.equal(stats.isError, false);
+    assertValidToolOutput('get_user_profile', profile);
+    assert.equal((profile.envelope.data?.['profile'] as Record<string, unknown>)['uid'], 'uid-alice');
+
+    const goals = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_goals', arguments: {} }, accessToken)).json,
+    );
+    assertValidToolOutput('get_goals', goals);
+    assert.equal(goals.envelope.data?.['count'], 1);
+
+    const activities = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_activities', arguments: {} }, accessToken)).json,
+    );
+    assertValidToolOutput('get_activities', activities);
+    assert.equal(activities.envelope.data?.['count'], 1);
+
+    const daily = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          { name: 'get_daily_schedule', arguments: { date: '2026-12-23' } },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('get_daily_schedule', daily);
+    assert.equal((daily.envelope.data?.['activities'] as unknown[]).length, 1);
+
+    const weekly = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          { name: 'get_weekly_schedule', arguments: { weekStartDate: '2026-12-21' } },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('get_weekly_schedule', weekly);
+    assert.equal(weekly.envelope.data?.['totalActivities'], 1);
+
+    const stats = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'get_statistics',
+            arguments: { dateFrom: '2026-12-23', dateTo: '2026-12-23' },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('get_statistics', stats);
     assert.equal(stats.envelope.data?.['completedActivities'], 1);
     assert.equal(stats.envelope.data?.['activeGoalsCount'], 1);
 
-    const freeResp = await mcpRpc(
-      'tools/call',
-      {
-        name: 'find_free_time',
-        arguments: { date: '2026-12-23', minDurationMinutes: 60 },
-      },
-      accessToken,
+    const free = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'find_free_time',
+            arguments: { date: '2026-12-23', minDurationMinutes: 60 },
+          },
+          accessToken,
+        )
+      ).json,
     );
-    const free = parseToolEnvelope(freeResp.json);
-    assert.equal(free.isError, false);
+    assertValidToolOutput('find_free_time', free);
     assert.equal((free.envelope.data?.['freeSlots'] as unknown[]).length, 2);
+
+    // Bob (empty user — tests both empty results and cross-user UID isolation)
+    const bobProfile = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_user_profile', arguments: {} }, bobAccessToken)).json,
+    );
+    assertValidToolOutput('get_user_profile', bobProfile);
+    assert.equal(bobProfile.envelope.data?.['profile'], null);
+
+    const bobGoals = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_goals', arguments: {} }, bobAccessToken)).json,
+    );
+    assertValidToolOutput('get_goals', bobGoals);
+    assert.equal(bobGoals.envelope.data?.['count'], 0);
+
+    const bobActivities = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'get_activities', arguments: {} }, bobAccessToken)).json,
+    );
+    assertValidToolOutput('get_activities', bobActivities);
+    assert.equal(bobActivities.envelope.data?.['count'], 0);
+
+    const bobDaily = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          { name: 'get_daily_schedule', arguments: { date: '2026-12-23' } },
+          bobAccessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('get_daily_schedule', bobDaily);
+    assert.equal(bobDaily.envelope.data?.['plan'], null);
+    assert.deepEqual(bobDaily.envelope.data?.['activities'], []);
+
+    const bobStats = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'get_statistics',
+            arguments: { dateFrom: '2026-12-23', dateTo: '2026-12-23' },
+          },
+          bobAccessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('get_statistics', bobStats);
+    assert.equal(bobStats.envelope.data?.['totalActivities'], 0);
+    assert.equal(bobStats.envelope.data?.['completionRate'], 0);
+
+    // Caller-supplied userId/email must be rejected by strict inputSchema
+    const injectedUidResp = await mcpRpc(
+      'tools/call',
+      { name: 'get_goals', arguments: { userId: 'uid-alice' } },
+      bobAccessToken,
+    );
+    const injectedUidResult = injectedUidResp.json?.['result'] as {
+      isError?: boolean;
+      content?: Array<{ text: string }>;
+      structuredContent?: Record<string, unknown>;
+    };
+    assert.equal(injectedUidResult.isError, true);
+    assert.equal(injectedUidResult.structuredContent, undefined);
+    assert.match(injectedUidResult.content?.[0]?.text ?? '', /userId|Unrecognized key/i);
+  });
+
+  it('returns schema-valid structuredContent for write and destructive tools and enforces confirmations', async () => {
+    const tz = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'set_user_timezone',
+            arguments: { timezone: 'Asia/Tehran', idempotencyKey: 'e2e-tz-001' },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('set_user_timezone', tz);
+    assert.equal(tz.envelope.data?.['timezone'], 'Asia/Tehran');
 
     const createArgs = {
       title: 'Review test suite',
@@ -297,13 +515,164 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       (await mcpRpc('tools/call', { name: 'create_activity', arguments: createArgs }, accessToken))
         .json,
     );
+    assertValidToolOutput('create_activity', first);
+    assert.equal(first.envelope.deduplicated, false);
+
     const second = parseToolEnvelope(
       (await mcpRpc('tools/call', { name: 'create_activity', arguments: createArgs }, accessToken))
         .json,
     );
-    assert.equal(first.isError, false);
-    assert.equal(first.envelope.deduplicated, false);
+    assertValidToolOutput('create_activity', second);
     assert.equal(second.envelope.deduplicated, true);
+
+    const createdId = (first.envelope.data?.['activity'] as Record<string, unknown>)['id'] as string;
+
+    const updated = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'update_activity',
+            arguments: {
+              activityId: createdId,
+              title: 'Review MCP test suite',
+              status: 'completed',
+              idempotencyKey: 'e2e-update-001',
+            },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('update_activity', updated);
+    assert.equal(
+      (updated.envelope.data?.['activity'] as Record<string, unknown>)['title'],
+      'Review MCP test suite',
+    );
+
+    // Non-destructive daily plan succeeds without confirmationId
+    const plan = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'create_daily_plan',
+            arguments: {
+              date: '2026-12-24',
+              summary: 'Focus day',
+              replaceExisting: false,
+              activities: [
+                {
+                  title: 'Morning deep work',
+                  date: '2026-12-24',
+                  startMinutes: 540,
+                  durationMinutes: 90,
+                },
+              ],
+              idempotencyKey: 'e2e-plan-001',
+            },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('create_daily_plan', plan);
+    assert.equal(plan.envelope.data?.['replacedCount'], 0);
+
+    // Replacing an existing daily plan requires explicit confirmation
+    const replaceArgs = {
+      date: '2026-12-24',
+      summary: 'Updated focus day',
+      replaceExisting: true,
+      activities: [
+        {
+          title: 'Afternoon deep work',
+          date: '2026-12-24',
+          startMinutes: 780,
+          durationMinutes: 90,
+        },
+      ],
+      idempotencyKey: 'e2e-plan-replace-001',
+    };
+    const replaceChallenge = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          { name: 'create_daily_plan', arguments: replaceArgs },
+          accessToken,
+        )
+      ).json,
+    );
+    assert.equal(replaceChallenge.isError, true);
+    assert.equal(replaceChallenge.envelope.error?.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(replaceChallenge.structuredContent, undefined);
+    const replaceConfirmId = (
+      replaceChallenge.envelope.error as { confirmationId?: string; confirmationUrl?: string } | undefined
+    )?.confirmationId;
+    const replaceConfirmUrl = (
+      replaceChallenge.envelope.error as { confirmationUrl?: string } | undefined
+    )?.confirmationUrl;
+    assert.ok(replaceConfirmId);
+    assert.ok(replaceConfirmUrl?.includes('/confirmations/review?token='));
+
+    // Bob cannot approve Alice's confirmation challenge
+    await assert.rejects(() => confirmations.approve(replaceConfirmId, 'uid-bob'));
+
+    await confirmations.approve(replaceConfirmId, 'uid-alice');
+    const replaced = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'create_daily_plan',
+            arguments: { ...replaceArgs, confirmationId: replaceConfirmId },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('create_daily_plan', replaced);
+    assert.equal(replaced.envelope.data?.['replacedCount'], 1);
+
+    // Deleting an activity requires explicit confirmation
+    const deleteArgs = {
+      activityId: createdId,
+      idempotencyKey: 'e2e-delete-001',
+    };
+    const deleteChallenge = parseToolEnvelope(
+      (await mcpRpc('tools/call', { name: 'delete_activity', arguments: deleteArgs }, accessToken))
+        .json,
+    );
+    assert.equal(deleteChallenge.isError, true);
+    assert.equal(deleteChallenge.envelope.error?.code, 'CONFIRMATION_REQUIRED');
+    assert.equal(deleteChallenge.structuredContent, undefined);
+    const deleteConfirmId = (
+      deleteChallenge.envelope.error as { confirmationId?: string; confirmationUrl?: string } | undefined
+    )?.confirmationId;
+    const deleteConfirmUrl = (
+      deleteChallenge.envelope.error as { confirmationUrl?: string } | undefined
+    )?.confirmationUrl;
+    assert.ok(deleteConfirmId);
+    assert.ok(deleteConfirmUrl?.includes('/confirmations/review?token='));
+
+    // Bob cannot approve Alice's delete challenge
+    await assert.rejects(() => confirmations.approve(deleteConfirmId, 'uid-bob'));
+
+    await confirmations.approve(deleteConfirmId, 'uid-alice');
+    const deleted = parseToolEnvelope(
+      (
+        await mcpRpc(
+          'tools/call',
+          {
+            name: 'delete_activity',
+            arguments: { ...deleteArgs, confirmationId: deleteConfirmId },
+          },
+          accessToken,
+        )
+      ).json,
+    );
+    assertValidToolOutput('delete_activity', deleted);
+    assert.equal(deleted.envelope.data?.['deletedActivityId'], createdId);
   });
 
   it('blocks access immediately after /oauth/revoke', async () => {
@@ -316,5 +685,67 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
 
     const afterRevoke = await mcpRpc('tools/list', {}, accessToken);
     assert.equal(afterRevoke.status, 401);
+  });
+
+  it('enforces OAuth endpoint rate limits with HTTP 429 and Retry-After', async () => {
+    const rlConfig = loadConfig({
+      NODE_ENV: 'test',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://mcp.example.test',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      RATE_LIMIT_REGISTER_PER_HOUR: '2',
+      OAUTH_MAX_CLIENTS: '10',
+    });
+    const rlApp = createApp({
+      config: rlConfig,
+      oauth: new OAuthService(rlConfig, new OAuthTokenStore(), null),
+      tools: {
+        repository: new FakeMyPlanRepository(),
+        confirmations: new ConfirmationStore(300, rlConfig.publicBaseUrl),
+        idempotency: new IdempotencyStore(300),
+        timezones: new UserTimezoneStore(),
+      },
+    });
+
+    const rlServer = await new Promise<Server>((resolve) => {
+      const s = rlApp.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = rlServer.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const rlBase = `http://127.0.0.1:${addr.port}`;
+      const body = JSON.stringify({
+        client_name: 'RL Client',
+        redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/rl'],
+      });
+
+      const r1 = await fetch(`${rlBase}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+      const r2 = await fetch(`${rlBase}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+      const r3 = await fetch(`${rlBase}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body,
+      });
+
+      assert.equal(r1.status, 201);
+      assert.equal(r1.headers.get('x-ratelimit-limit'), '2');
+      assert.equal(r2.status, 201);
+      assert.equal(r2.headers.get('x-ratelimit-remaining'), '0');
+      assert.equal(r3.status, 429);
+      assert.ok(Number(r3.headers.get('retry-after')) >= 1);
+      const errJson = (await r3.json()) as { error: string };
+      assert.equal(errJson.error, 'temporarily_unavailable');
+    } finally {
+      await new Promise<void>((resolve) => rlServer.close(() => resolve()));
+    }
   });
 });

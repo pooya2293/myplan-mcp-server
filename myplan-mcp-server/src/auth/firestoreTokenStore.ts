@@ -106,6 +106,11 @@ export class FirestoreOAuthStore implements OAuthStore {
     return data ? { ...data, redirectUris: [...data.redirectUris] } : undefined;
   }
 
+  async countClients(): Promise<number> {
+    const snap = await this.col(OAUTH_COLLECTIONS.clients).get();
+    return snap.docs.length;
+  }
+
   async savePendingLogin(session: PendingLoginSession): Promise<void> {
     const id = sha256Hex(session.googleState);
     await this.col(OAUTH_COLLECTIONS.pendingLogins)

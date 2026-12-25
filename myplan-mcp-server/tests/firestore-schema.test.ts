@@ -637,4 +637,119 @@ describe('FirestoreMyPlanRepository (In-Memory Firestore Matching firestore.rule
     });
     assert.deepEqual(bulkDb.batchCommitSizes, [350, 10]);
   });
+
+  it('cleans up orphaned upcomingActivities and unreferenced scheduledActivities on replaceExisting=true without touching other dates or goal templates', async () => {
+    const db = new InMemoryFirestore();
+    db.seed('users/uid-alice/scheduleBlocks/today-block-1-am', {
+      userId: 'uid-alice',
+      dateKey: '2026-12-23',
+      periodName: 'AM',
+      startTime: '08:00',
+      endTime: '09:00',
+      label: 'Replaced today',
+      fillHex: 0xff8abce2,
+      iconKey: 'book',
+      completed: false,
+      sortOrder: 0,
+      executionStatus: 'SCHEDULED',
+      scheduledActivityId: 'sa-only-today',
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-20T00:00:00Z',
+    });
+    db.seed('users/uid-alice/scheduleBlocks/today-block-shared-am', {
+      userId: 'uid-alice',
+      dateKey: '2026-12-23',
+      periodName: 'AM',
+      startTime: '10:00',
+      endTime: '11:00',
+      label: 'Shared series today',
+      fillHex: 0xff8abce2,
+      iconKey: 'book',
+      completed: false,
+      sortOrder: 1,
+      executionStatus: 'SCHEDULED',
+      scheduledActivityId: 'sa-shared-other-day',
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-20T00:00:00Z',
+    });
+    db.seed('users/uid-alice/scheduleBlocks/tomorrow-block-shared-am', {
+      userId: 'uid-alice',
+      dateKey: '2026-12-24',
+      periodName: 'AM',
+      startTime: '10:00',
+      endTime: '11:00',
+      label: 'Shared series tomorrow',
+      fillHex: 0xff8abce2,
+      iconKey: 'book',
+      completed: false,
+      sortOrder: 0,
+      executionStatus: 'SCHEDULED',
+      scheduledActivityId: 'sa-shared-other-day',
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-20T00:00:00Z',
+    });
+    db.seed('users/uid-alice/upcomingActivities/up-today-orphan', {
+      userId: 'uid-alice',
+      dateKey: '2026-12-23',
+      linkedBlockId: 'today-block-1-am',
+      scheduledActivityId: 'sa-only-today',
+    });
+    db.seed('users/uid-alice/upcomingActivities/up-tomorrow-keep', {
+      userId: 'uid-alice',
+      dateKey: '2026-12-24',
+      linkedBlockId: 'tomorrow-block-shared-am',
+      scheduledActivityId: 'sa-shared-other-day',
+    });
+    db.seed('users/uid-alice/scheduledActivities/sa-only-today', {
+      userId: 'uid-alice',
+      label: 'Only today instance',
+    });
+    db.seed('users/uid-alice/scheduledActivities/sa-shared-other-day', {
+      userId: 'uid-alice',
+      label: 'Referenced tomorrow too',
+    });
+    db.seed('users/uid-alice/goalActivities/ga-template', {
+      userId: 'uid-alice',
+      label: 'Canonical goal template',
+    });
+    db.seed('users/uid-bob/scheduleBlocks/bob-today', {
+      userId: 'uid-bob',
+      dateKey: '2026-12-23',
+      periodName: 'AM',
+      startTime: '08:00',
+      endTime: '09:00',
+      label: 'Bob untouched',
+      fillHex: 0xff8abce2,
+      iconKey: 'book',
+      completed: false,
+      sortOrder: 0,
+      executionStatus: 'SCHEDULED',
+      createdAt: '2026-12-20T00:00:00Z',
+      updatedAt: '2026-12-20T00:00:00Z',
+    });
+
+    const repo = new FirestoreMyPlanRepository(db, makeTestSchema(true), {
+      fieldValues: { serverTimestamp: () => MOCK_SERVER_TS, delete: () => MOCK_DELETE_FIELD },
+    });
+    const res = await repo.createDailyPlan('uid-alice', {
+      date: '2026-12-23',
+      replaceExisting: true,
+      activities: [
+        { title: 'Fresh block', date: '2026-12-23', startMinutes: 540, durationMinutes: 60 },
+      ],
+    });
+
+    assert.equal(res.replacedCount, 2);
+    assert.equal(db.docs.has('users/uid-alice/scheduleBlocks/today-block-1-am'), false);
+    assert.equal(db.docs.has('users/uid-alice/scheduleBlocks/today-block-shared-am'), false);
+    assert.equal(db.docs.has('users/uid-alice/upcomingActivities/up-today-orphan'), false);
+    assert.equal(db.docs.has('users/uid-alice/scheduledActivities/sa-only-today'), false);
+
+    // Must preserve records referenced by other dates, goal templates, and other users.
+    assert.equal(db.docs.has('users/uid-alice/scheduleBlocks/tomorrow-block-shared-am'), true);
+    assert.equal(db.docs.has('users/uid-alice/upcomingActivities/up-tomorrow-keep'), true);
+    assert.equal(db.docs.has('users/uid-alice/scheduledActivities/sa-shared-other-day'), true);
+    assert.equal(db.docs.has('users/uid-alice/goalActivities/ga-template'), true);
+    assert.equal(db.docs.has('users/uid-bob/scheduleBlocks/bob-today'), true);
+  });
 });

@@ -21,7 +21,7 @@ export async function runGetUserProfile(rawInput: unknown, ctx: ToolExecutionCon
   assertScope(ctx.auth.scopes, 'get_user_profile');
   GetUserProfileInputSchema.parse(rawInput ?? {});
   const profile = await ctx.deps.repository.getUserProfile(ctx.auth.firebaseUid);
-  const explicitTimezone = ctx.deps.timezones.get(ctx.auth.firebaseUid);
+  const explicitTimezone = await ctx.deps.timezones.get(ctx.auth.firebaseUid);
   if (!profile) {
     return {
       profile: null,

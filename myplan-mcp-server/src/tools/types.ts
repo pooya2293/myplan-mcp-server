@@ -1,14 +1,14 @@
 import type { AuthenticatedUser } from '../auth/types.js';
 import type { MyPlanRepository } from '../firebase/repository.js';
-import type { ConfirmationStore } from '../permissions/confirmationStore.js';
-import type { UserTimezoneStore } from '../preferences/timezoneStore.js';
-import type { IdempotencyStore } from '../validation/idempotency.js';
+import type { ConfirmationStoreLike } from '../permissions/confirmationStore.js';
+import type { TimezoneStoreLike } from '../preferences/timezoneStore.js';
+import type { IdempotencyStoreLike } from '../validation/idempotency.js';
 
 export interface ToolRuntimeDeps {
   repository: MyPlanRepository;
-  confirmations: ConfirmationStore;
-  idempotency: IdempotencyStore;
-  timezones: UserTimezoneStore;
+  confirmations: ConfirmationStoreLike;
+  idempotency: IdempotencyStoreLike;
+  timezones: TimezoneStoreLike;
 }
 
 export interface ToolExecutionContext {
@@ -26,6 +26,7 @@ export interface McpToolEnvelope<T = unknown> {
     code: string;
     message: string;
     confirmationId?: string;
+    confirmationUrl?: string;
     expiresAt?: string;
     summary?: string;
   };

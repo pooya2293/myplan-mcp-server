@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Privacy Policy — MyPlan MCP</title>
+    <style>
+      :root { color-scheme: light dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 32px 20px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        line-height: 1.65;
+      }
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 16px;
+        padding: 36px 32px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+      }
+      .brand {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #38bdf8;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: 28px;
+        line-height: 1.2;
+        margin: 0 0 8px;
+      }
+      .meta {
+        font-size: 13px;
+        color: #94a3b8;
+        margin: 0 0 22px;
+      }
+      .notice {
+        padding: 14px 16px;
+        border-radius: 10px;
+        background: rgba(251, 191, 36, 0.12);
+        border: 1px solid rgba(251, 191, 36, 0.35);
+        color: #fef3c7;
+        font-size: 13px;
+        margin-bottom: 26px;
+      }
+      h2 {
+        font-size: 18px;
+        margin: 28px 0 10px;
+        color: #e2e8f0;
+        border-bottom: 1px solid #334155;
+        padding-bottom: 6px;
+      }
+      p { margin: 0 0 14px; font-size: 15px; color: #cbd5e1; }
+      ul { margin: 0 0 16px; padding-left: 20px; color: #cbd5e1; font-size: 15px; }
+      li + li { margin-top: 6px; }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        margin: 12px 0 18px;
+        font-size: 14px;
+      }
+      th, td {
+        text-align: left;
+        padding: 10px 12px;
+        border-bottom: 1px solid #334155;
+        vertical-align: top;
+      }
+      th { color: #e2e8f0; font-weight: 600; background: rgba(15, 23, 42, 0.55); }
+      td { color: #cbd5e1; }
+      a { color: #7dd3fc; text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      code {
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 5px;
+        padding: 1px 6px;
+        font-size: 13px;
+        color: #e2e8f0;
+      }
+      nav {
+        margin-top: 32px;
+        padding-top: 18px;
+        border-top: 1px solid #334155;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        font-size: 14px;
+      }
+      @media (max-width: 600px) {
+        main { padding: 24px 18px; }
+        h1 { font-size: 24px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">MyPlan MCP</div>
+      <h1>Privacy Policy</h1>
+      <p class="meta">
+        Operator: <strong>[LEGAL_ENTITY_NAME]</strong> &middot;
+        Effective date: <strong>[EFFECTIVE_DATE]</strong> &middot;
+        Service URL: <strong>[PRODUCTION_BASE_URL]</strong>
+      </p>
+
+      <div class="notice">
+        <strong>Pre-Launch Draft Notice:</strong> This policy template is grounded in the current
+        MyPlan MCP server data flows and must be completed with verified legal details and reviewed
+        before public release. Replace all bracketed placeholders prior to publication.
+      </div>
+
+      <h2>1. Overview</h2>
+      <p>
+        This Privacy Policy explains how <strong>[LEGAL_ENTITY_NAME]</strong> ("we", "us") processes
+        personal data when you connect an AI assistant (such as ChatGPT) to your existing MyPlan
+        account through the MyPlan remote Model Context Protocol (MCP) server hosted at
+        <code>[PRODUCTION_BASE_URL]</code>.
+      </p>
+      <p>
+        This connector works only with an existing, active MyPlan account. Signing in through this
+        connector does <strong>not</strong> create a new MyPlan account.
+      </p>
+
+      <h2>2. Data We Process</h2>
+      <p>We process only the minimum data needed to authenticate your account and execute the planning tools you request:</p>
+      <ul>
+        <li>
+          <strong>Account &amp; identity verification data:</strong> Your verified Google email
+          address, Google account identifier, and the matching existing MyPlan user identifier,
+          display name, and authentication provider metadata.
+        </li>
+        <li>
+          <strong>Planning &amp; schedule data:</strong> Your MyPlan goals, scheduled activities,
+          daily and weekly schedules, activity status values (<code>planned</code>,
+          <code>in_progress</code>, <code>completed</code>, <code>skipped</code>), completion
+          statistics, and available time windows.
+        </li>
+        <li>
+          <strong>Timezone preference:</strong> Your explicit IANA timezone preference (defaulting
+          to <code>Asia/Tehran</code> until changed).
+        </li>
+        <li>
+          <strong>Security &amp; connection records:</strong> OAuth 2.1 client registration metadata,
+          SHA-256-hashed access tokens, refresh tokens, authorization codes, and account-link
+          records scoped to your verified user account. When requested via the OpenID Connect
+          UserInfo endpoint (<code>openid</code> and <code>email</code> scopes), the server returns
+          a derived opaque subject identifier along with your email address and verification status
+          rather than exposing internal account identifiers.
+        </li>
+        <li>
+          <strong>Confirmation records:</strong> Short-lived, single-use approval records and
+          browser verification sessions created when you request high-impact actions (deleting an
+          activity or replacing an existing day's schedule).
+        </li>
+        <li>
+          <strong>Operational safeguards:</strong> Short-term hashed request rate-limit counters
+          and temporary duplicate-request (idempotency) records used to prevent abuse and accidental
+          double writes.
+        </li>
+      </ul>
+      <p>
+        The MyPlan MCP server does <strong>not</strong> request or store payment card details,
+        government identification numbers, health records, or your full ChatGPT conversation
+        history.
+      </p>
+
+      <h2>3. How We Use Data</h2>
+      <ul>
+        <li>Authenticate you via Google Sign-In and match you to your existing MyPlan account.</li>
+        <li>Enforce strict per-user isolation so you can access and update only your own data.</li>
+        <li>Execute read and write planning requests initiated by you through your connected client.</li>
+        <li>Require explicit Google-verified browser confirmation before permanent deletions or schedule replacements.</li>
+        <li>Protect the service against abuse, replay attacks, CSRF, and duplicate write requests.</li>
+      </ul>
+
+      <h2>4. Third-Party Services &amp; Data Sharing</h2>
+      <p>We do not sell your personal data. Data is processed only by the services required to operate this connector:</p>
+      <ul>
+        <li>
+          <strong>Google (Google Sign-In, Firebase Authentication, Cloud Firestore, and cloud hosting infrastructure):</strong>
+          Used to verify Google identities, look up existing MyPlan accounts, store application and
+          connection records, and host the server.
+        </li>
+        <li>
+          <strong>OpenAI / ChatGPT (or another MCP client you authorize):</strong>
+          When you invoke a tool, the requested MyPlan planning output is returned over HTTPS to the
+          connected client you authorized, where it is governed by that client provider's own privacy
+          policy and settings.
+        </li>
+      </ul>
+
+      <h2>5. Data Retention</h2>
+      <p>
+        MyPlan application data (profile, goals, and activities) remains in your existing MyPlan
+        account until you modify or delete it. Connector-specific operational records use the
+        following default retention windows (configurable by the server operator) and are subject
+        to periodic automated cleanup:
+      </p>
+      <table>
+        <thead>
+          <tr>
+            <th>Record Type</th>
+            <th>Default Retention</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>OAuth authorization codes</td>
+            <td>2 minutes (single use)</td>
+          </tr>
+          <tr>
+            <td>OAuth access tokens</td>
+            <td>15 minutes</td>
+          </tr>
+          <tr>
+            <td>OAuth refresh tokens</td>
+            <td>Up to 30 days (rotating)</td>
+          </tr>
+          <tr>
+            <td>Confirmation challenges &amp; review sessions</td>
+            <td>5 minutes (single use)</td>
+          </tr>
+          <tr>
+            <td>Completed duplicate-request (idempotency) records</td>
+            <td>1 hour</td>
+          </tr>
+          <tr>
+            <td>Rate-limit counters</td>
+            <td>1 minute to 1 hour (fixed window)</td>
+          </tr>
+          <tr>
+            <td>Saved IANA timezone preference</td>
+            <td>Stored until updated or deleted</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2>6. Security Measures</h2>
+      <ul>
+        <li>All production traffic uses HTTPS with strict CORS allowlists and Content Security Policy headers.</li>
+        <li>OAuth 2.1 uses PKCE (<code>S256</code>) and resource binding to this server's MCP endpoint.</li>
+        <li>Access tokens, refresh tokens, authorization codes, and confirmation tokens are hashed with SHA-256 before storage.</li>
+        <li>Browser cookies used during sign-in and confirmation review are restricted to <code>HttpOnly</code> and path-scoped routes.</li>
+        <li>No tracking scripts, advertising beacons, or third-party analytics scripts are embedded on MyPlan sign-in, confirmation, or policy pages.</li>
+      </ul>
+
+      <h2>7. Your Choices &amp; Disconnecting</h2>
+      <p>
+        You can disconnect the MyPlan connector at any time from your ChatGPT app settings, or
+        request revocation of active sessions via the server's revocation endpoints
+        (<code>/oauth/revoke</code> and <code>/oauth/revoke-all</code>). You may also request
+        access, correction, or deletion of your MyPlan data by contacting us below.
+      </p>
+      <p>
+        Note that deleting an individual scheduled activity via the connector requires your explicit
+        browser confirmation and permanently removes that scheduled entry while preserving goal
+        templates.
+      </p>
+
+      <h2>8. Governing Law &amp; Changes</h2>
+      <p>
+        This policy is maintained under the laws of <strong>[JURISDICTION]</strong>. If we make
+        material changes to this policy, we will update the effective date above and publish the
+        revised version at this URL.
+      </p>
+
+      <h2>9. Contact Information</h2>
+      <p>
+        Operator: <strong>[LEGAL_ENTITY_NAME]</strong><br />
+        Registered address: <strong>[REGISTERED_ADDRESS]</strong><br />
+        Privacy contact: <strong>[PRIVACY_CONTACT_EMAIL]</strong><br />
+        General support: <strong>[SUPPORT_CONTACT_EMAIL]</strong>
+      </p>
+
+      <nav aria-label="Legal and support navigation">
+        <a href="/privacy">Privacy Policy</a>
+        <a href="/terms">Terms of Service</a>
+        <a href="/support">Support</a>
+      </nav>
+    </main>
+  </body>
+</html>

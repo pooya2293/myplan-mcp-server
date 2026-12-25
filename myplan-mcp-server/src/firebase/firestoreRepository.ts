@@ -96,7 +96,13 @@ export interface FirestoreRepositoryOptions {
   /** Verified email resolver backed strictly by Firebase/Google OAuth identity. */
   resolveAuthEmail?: (uid: string) => Promise<string | null>;
   /** Explicit per-user IANA timezone resolver (initial default: Asia/Tehran). */
-  resolveUserTimezone?: (uid: string) => string;
+  resolveUserTimezone?: (uid: string) => Promise<string> | string;
+  /**
+   * Authoritative runtime MYPLAN_SCHEMA_VERIFIED gate.
+   * When false, all repository operations fail closed with SchemaNotConfiguredError
+   * even if the static schema mapping specification has configured=true.
+   */
+  schemaVerified?: boolean;
 }
 
 const DEFAULT_FIELD_VALUES: FieldValueProvider = {
@@ -140,7 +146,8 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
   private readonly db: FirestoreClientLike | null;
   private readonly fieldValues: FieldValueProvider;
   private readonly resolveAuthEmail?: (uid: string) => Promise<string | null>;
-  private readonly resolveUserTimezone?: (uid: string) => string;
+  private readonly resolveUserTimezone?: (uid: string) => Promise<string> | string;
+  private readonly schemaVerified: boolean;
 
   constructor(
     db: Firestore | FirestoreClientLike | null,
@@ -151,6 +158,7 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     this.fieldValues = options.fieldValues ?? DEFAULT_FIELD_VALUES;
     this.resolveAuthEmail = options.resolveAuthEmail;
     this.resolveUserTimezone = options.resolveUserTimezone;
+    this.schemaVerified = options.schemaVerified ?? this.schema.configured;
   }
 
   private requireReady(operation: string, uid: string): FirestoreClientLike {
@@ -162,7 +170,7 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
         `Invalid Firebase UID format for Firestore path in "${operation}".`,
       );
     }
-    assertSchemaConfigured(operation, this.schema);
+    assertSchemaConfigured(operation, this.schema, this.schemaVerified);
     if (!this.db) {
       throw new Error(`Firestore client is not initialized for "${operation}".`);
     }
@@ -289,7 +297,9 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     }
 
     const authEmail = this.resolveAuthEmail ? await this.resolveAuthEmail(uid) : null;
-    const explicitTimezone = this.resolveUserTimezone ? this.resolveUserTimezone(uid) : DEFAULT_USER_TIMEZONE;
+    const explicitTimezone = this.resolveUserTimezone
+      ? await this.resolveUserTimezone(uid)
+      : DEFAULT_USER_TIMEZONE;
     return decodeUserProfile(uid, profileData, settingsData, authEmail, explicitTimezone);
   }
 
@@ -540,21 +550,77 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
       }
     }
 
-    const docsToDelete: FirestoreDocRefLike[] = [];
+    const deletedBlockRefs: FirestoreDocRefLike[] = [];
+    const deletedBlockIds = new Set<string>();
+    const deletedBaseIds = new Set<string>();
+    const candidateScheduledIds = new Set<string>();
+    const otherDateScheduledIds = new Set<string>();
+    const upcomingRefsToDelete: FirestoreDocRefLike[] = [];
+    const scheduledRefsToDelete: FirestoreDocRefLike[] = [];
+
     if (input.replaceExisting) {
-      const existingSnap = await scheduleCol.get();
-      for (const doc of existingSnap.docs) {
+      const upcomingCol = this.subCollection(db, uid, 'upcomingActivities');
+      const scheduledCol = this.subCollection(db, uid, 'scheduledActivities');
+
+      const [existingBlocksSnap, existingUpcomingSnap] = await Promise.all([
+        scheduleCol.get(),
+        upcomingCol.get(),
+      ]);
+
+      for (const doc of existingBlocksSnap.docs) {
         const data = doc.data();
         if (!data) continue;
         this.assertOwnerField(uid, 'scheduleBlocks', doc.id, data);
+        const saId =
+          typeof data['scheduledActivityId'] === 'string' && data['scheduledActivityId'].length > 0
+            ? sanitizeFirestoreDocId(data['scheduledActivityId'])
+            : null;
         if (data['dateKey'] === input.date) {
-          docsToDelete.push(scheduleCol.doc(doc.id));
+          deletedBlockRefs.push(scheduleCol.doc(doc.id));
+          deletedBlockIds.add(doc.id);
+          deletedBaseIds.add(extractBaseBlockId(doc.id));
+          if (saId) candidateScheduledIds.add(saId);
+        } else if (saId) {
+          otherDateScheduledIds.add(saId);
         }
+      }
+
+      for (const doc of existingUpcomingSnap.docs) {
+        const data = doc.data();
+        if (!data) continue;
+        this.assertOwnerField(uid, 'upcomingActivities', doc.id, data);
+        const linkedId = typeof data['linkedBlockId'] === 'string' ? data['linkedBlockId'] : null;
+        const linkedBase = linkedId ? extractBaseBlockId(linkedId) : null;
+        const saId =
+          typeof data['scheduledActivityId'] === 'string' && data['scheduledActivityId'].length > 0
+            ? sanitizeFirestoreDocId(data['scheduledActivityId'])
+            : null;
+        if (
+          data['dateKey'] === input.date &&
+          linkedId !== null &&
+          (deletedBlockIds.has(linkedId) || (linkedBase !== null && deletedBaseIds.has(linkedBase)))
+        ) {
+          upcomingRefsToDelete.push(upcomingCol.doc(doc.id));
+          if (saId) candidateScheduledIds.add(saId);
+        } else if (saId) {
+          otherDateScheduledIds.add(saId);
+        }
+      }
+
+      for (const saId of candidateScheduledIds) {
+        if (otherDateScheduledIds.has(saId)) continue;
+        const saSnap = await scheduledCol.doc(saId).get();
+        if (!saSnap.exists) continue;
+        const saData = saSnap.data() ?? {};
+        this.assertOwnerField(uid, 'scheduledActivities', saId, saData);
+        scheduledRefsToDelete.push(scheduledCol.doc(saId));
       }
     }
 
     const ops = [
-      ...docsToDelete.map((ref) => ({ kind: 'delete' as const, ref })),
+      ...deletedBlockRefs.map((ref) => ({ kind: 'delete' as const, ref })),
+      ...upcomingRefsToDelete.map((ref) => ({ kind: 'delete' as const, ref })),
+      ...scheduledRefsToDelete.map((ref) => ({ kind: 'delete' as const, ref })),
       ...preparedCreates.map(({ docId, translated }) => ({
         kind: 'set' as const,
         ref: scheduleCol.doc(docId),
@@ -583,7 +649,7 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     return {
       plan: input.summary ? { ...plan, summary: input.summary } : plan,
       activities,
-      replacedCount: docsToDelete.length,
+      replacedCount: deletedBlockRefs.length,
     };
   }
 }

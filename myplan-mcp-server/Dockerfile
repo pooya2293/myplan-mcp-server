@@ -14,6 +14,7 @@ ENV PORT=8080
 COPY package.json package-lock.json* ./
 RUN (npm ci --omit=dev || npm install --omit=dev) && npm cache clean --force
 COPY --from=build /app/dist ./dist
+COPY public ./public
 USER node
 EXPOSE 8080
 CMD ["node", "dist/index.js"]

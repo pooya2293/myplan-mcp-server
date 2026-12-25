@@ -1,15 +1,28 @@
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { ServerConfig } from '../config/env.js';
+import { renderConfirmationStatusPage } from '../permissions/confirmationPage.js';
+import {
+  ConfirmationOwnershipError,
+  ConfirmationStateError,
+  type ConfirmationStoreLike,
+} from '../permissions/confirmationStore.js';
 import { requireBearerAuth } from './middleware.js';
 import { OAuthError, type OAuthService } from './oauthService.js';
+import {
+  InMemoryRateLimitStore,
+  createOAuthRateLimitMiddleware,
+  type RateLimitStoreLike,
+} from './rateLimiter.js';
 import {
   SIGN_IN_CSP_HEADER,
   renderGoogleSignInPage,
   renderOAuthErrorPage,
 } from './signInPage.js';
 
-const STATE_COOKIE = 'myplan_oauth_state_nonce';
+export const CONFIRMATION_SESSION_COOKIE = 'myplan_confirm_session';
+export const OAUTH_STATE_COOKIE = 'myplan_oauth_state_nonce';
+const STATE_COOKIE = OAUTH_STATE_COOKIE;
 
 const RegisterClientSchema = z.object({
   client_name: z.string().max(120).optional(),
@@ -68,9 +81,41 @@ function sendBrowserOrJsonError(
   });
 }
 
-export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Router {
+export function createOAuthRouter(
+  oauth: OAuthService,
+  config: ServerConfig,
+  confirmations?: ConfirmationStoreLike,
+  rateLimitStore?: RateLimitStoreLike,
+): Router {
   const router = Router();
   const isProd = config.nodeEnv === 'production';
+  const limiterStore = rateLimitStore ?? new InMemoryRateLimitStore();
+
+  const registerLimiter = createOAuthRateLimitMiddleware({
+    store: limiterStore,
+    bucket: 'register',
+    limit: config.rateLimitRegisterPerHour,
+    windowSeconds: 3600,
+  });
+  const authorizeLimiter = createOAuthRateLimitMiddleware({
+    store: limiterStore,
+    bucket: 'authorize',
+    limit: config.rateLimitAuthorizePerMin,
+    windowSeconds: 60,
+  });
+  const tokenLimiter = createOAuthRateLimitMiddleware({
+    store: limiterStore,
+    bucket: 'token',
+    limit: config.rateLimitTokenPerMin,
+    windowSeconds: 60,
+    includeClientId: true,
+  });
+  const googleAuthLimiter = createOAuthRateLimitMiddleware({
+    store: limiterStore,
+    bucket: 'google_auth',
+    limit: config.rateLimitGooglePerMin,
+    windowSeconds: 60,
+  });
 
   // Scoped strictly to /oauth/google so the CSRF nonce cookie is sent to both
   // POST /oauth/google/start and GET /oauth/google/callback, never to /mcp.
@@ -82,18 +127,55 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
     path: '/oauth/google',
   };
 
+  const confirmSessionCookieOptions = {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: (isProd ? 'none' : 'lax') as 'none' | 'lax',
+    ...(isProd ? { partitioned: true } : {}),
+    path: '/confirmations',
+  };
+
   // RFC 8414 Authorization Server Metadata
   router.get('/.well-known/oauth-authorization-server', (_req: Request, res: Response) => {
     res.json(oauth.getAuthorizationServerMetadata());
   });
 
-  // RFC 9728 Protected Resource Metadata
-  router.get('/.well-known/oauth-protected-resource', (_req: Request, res: Response) => {
-    res.json(oauth.getProtectedResourceMetadata());
+  // OpenID Connect Discovery Metadata (publishes UserInfo & openid/email scopes)
+  router.get('/.well-known/openid-configuration', (_req: Request, res: Response) => {
+    res.json(oauth.getOpenIdConfiguration());
   });
 
+  // RFC 9728 Protected Resource Metadata (root + path-scoped /mcp discovery)
+  router.get(
+    ['/.well-known/oauth-protected-resource', '/.well-known/oauth-protected-resource/mcp'],
+    (_req: Request, res: Response) => {
+      res.json(oauth.getProtectedResourceMetadata());
+    },
+  );
+
+  // OpenID Connect UserInfo Endpoint (returns opaque pairwise sub; email & email_verified only with email scope)
+  const userInfoHandler = (req: Request, res: Response) => {
+    const user = req.authUser!;
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    if (!user.scopes.includes('openid')) {
+      res.setHeader(
+        'WWW-Authenticate',
+        'Bearer realm="myplan-mcp", error="insufficient_scope", scope="openid"',
+      );
+      res.status(403).json({
+        error: 'insufficient_scope',
+        error_description: 'Access token is missing required scope "openid".',
+      });
+      return;
+    }
+    res.status(200).json(oauth.buildUserInfoResponse(user));
+  };
+  router.get('/oauth/userinfo', requireBearerAuth(oauth, config), userInfoHandler);
+  router.post('/oauth/userinfo', requireBearerAuth(oauth, config), userInfoHandler);
+
   // Dynamic Client Registration (RFC 7591) for ChatGPT / MCP clients
-  router.post('/oauth/register', async (req: Request, res: Response) => {
+  router.post('/oauth/register', registerLimiter, async (req: Request, res: Response) => {
     try {
       const parsed = RegisterClientSchema.parse(req.body);
       const client = await oauth.registerDynamicClient(parsed);
@@ -108,7 +190,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
   });
 
   // OAuth 2.1 Authorization Endpoint -> renders dedicated Google Sign-In page
-  router.get('/oauth/authorize', async (req: Request, res: Response) => {
+  router.get('/oauth/authorize', authorizeLimiter, async (req: Request, res: Response) => {
     try {
       const parsed = AuthorizeQuerySchema.parse(req.query);
       const { client, scopes } = await oauth.validateAuthorizeRequest(parsed);
@@ -161,7 +243,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
   });
 
   // Triggered by the "Continue with Google" button on the dedicated Sign-In page.
-  router.post('/oauth/google/start', async (req: Request, res: Response) => {
+  router.post('/oauth/google/start', googleAuthLimiter, async (req: Request, res: Response) => {
     const body = req.body as Record<string, string | undefined>;
     const state = typeof body['state'] === 'string' ? body['state'] : undefined;
     const cookieNonce = (req.cookies?.[STATE_COOKIE] as string | undefined) ?? undefined;
@@ -202,6 +284,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
   // Google Sign-In Callback -> verifies Google identity, looks up existing Firebase UID
   router.get(
     ['/oauth/google/callback', '/oauth/google/callback/'],
+    googleAuthLimiter,
     async (req: Request, res: Response) => {
       const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
       const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
@@ -223,8 +306,81 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
       }
 
       try {
-        const { redirectUrl } = await oauth.completeGoogleCallback(state, cookieNonce, code);
-        res.redirect(302, redirectUrl);
+        const result = await oauth.completeGoogleCallback(state, cookieNonce, code);
+        if (result.kind === 'confirmation_review') {
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Pragma', 'no-cache');
+          res.setHeader('Referrer-Policy', 'no-referrer');
+          res.setHeader('Content-Security-Policy', SIGN_IN_CSP_HEADER);
+
+          if (!confirmations || !result.firebaseUid || !result.confirmationTokenHash) {
+            res
+              .status(500)
+              .type('html')
+              .send(
+                renderConfirmationStatusPage({
+                  status: 'invalid',
+                  title: 'Confirmation unavailable',
+                  message: 'Unable to verify this confirmation request right now.',
+                }),
+              );
+            return;
+          }
+
+          try {
+            // Confirm strict ownership before issuing the short-lived review session cookie.
+            await confirmations.getForOwnerByHash(result.confirmationTokenHash, result.firebaseUid);
+          } catch (err) {
+            if (err instanceof ConfirmationOwnershipError) {
+              res
+                .status(403)
+                .type('html')
+                .send(
+                  renderConfirmationStatusPage({
+                    status: 'wrong_account',
+                    title: 'Wrong MyPlan account',
+                    message:
+                      'You signed in with a different MyPlan account than the one that requested this action. No details were disclosed and nothing was approved.',
+                  }),
+                );
+              return;
+            }
+            if (err instanceof ConfirmationStateError) {
+              res
+                .status(err.status === 'not_found' ? 404 : 410)
+                .type('html')
+                .send(
+                  renderConfirmationStatusPage({
+                    status: err.status === 'not_found' ? 'invalid' : err.status,
+                    title:
+                      err.status === 'expired'
+                        ? 'Confirmation expired'
+                        : 'Confirmation unavailable',
+                    message: err.message,
+                  }),
+                );
+              return;
+            }
+            throw err;
+          }
+
+          const session = await confirmations.createReviewSession({
+            firebaseUid: result.firebaseUid,
+            tokenHash: result.confirmationTokenHash,
+            ttlSeconds: config.confirmationTokenTtlSeconds,
+          });
+          res.cookie(CONFIRMATION_SESSION_COOKIE, session.rawSessionToken, {
+            ...confirmSessionCookieOptions,
+            maxAge: config.confirmationTokenTtlSeconds * 1000,
+          });
+          res.redirect(302, '/confirmations/review');
+          return;
+        }
+
+        if (!result.redirectUrl) {
+          throw new OAuthError('server_error', 'Missing OAuth redirect target.', 500);
+        }
+        res.redirect(302, result.redirectUrl);
       } catch (err) {
         if (err instanceof OAuthError) {
           sendBrowserOrJsonError(
@@ -250,7 +406,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
   );
 
   // OAuth 2.1 Token Endpoint (supports authorization_code with PKCE and rotating refresh_token)
-  router.post('/oauth/token', async (req: Request, res: Response) => {
+  router.post('/oauth/token', tokenLimiter, async (req: Request, res: Response) => {
     const body = req.body as Record<string, string | undefined>;
     const grantType = body['grant_type'];
     const clientId = body['client_id'];
@@ -275,6 +431,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
           client_secret: clientSecret,
           redirect_uri: body['redirect_uri'],
           code_verifier: body['code_verifier'],
+          resource: body['resource'],
         });
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Pragma', 'no-cache');
@@ -290,6 +447,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
           refresh_token: body['refresh_token'],
           client_id: clientId,
           client_secret: clientSecret,
+          resource: body['resource'],
         });
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Pragma', 'no-cache');
@@ -297,7 +455,7 @@ export function createOAuthRouter(oauth: OAuthService, config: ServerConfig): Ro
         return;
       }
 
-      throw new OAuthError('unsupported_grant_type', `Unsupported grant_type: ${String(grantType)}`);
+      throw new OAuthError('unsupported_grant_type', 'Unsupported grant_type.');
     } catch (err) {
       handleOAuthError(res, err);
     }

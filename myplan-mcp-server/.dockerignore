@@ -3,6 +3,7 @@ dist/
 .env
 .env.*
 tests/
+release/
 *.log
 *service-account*.json
 *firebase-adminsdk*.json

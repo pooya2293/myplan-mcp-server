@@ -10,6 +10,7 @@ import {
 } from './tokenStore.js';
 import {
   ALL_SCOPES,
+  MCP_DATA_SCOPES,
   type AccountLinkRecord,
   type AuthenticatedUser,
   type OAuthScope,
@@ -55,7 +56,12 @@ export class OAuthService {
           clientId,
           clientSecretHash: null,
           clientName: 'Pre-registered MCP Client',
-          redirectUris: [...this.config.oauthAllowedRedirectPrefixes],
+          redirectUris: Array.from(
+            new Set([
+              ...this.config.oauthAllowedRedirectUris,
+              ...this.config.oauthAllowedRedirectPrefixes,
+            ]),
+          ),
           createdAt: Date.now(),
         });
       }
@@ -64,6 +70,49 @@ export class OAuthService {
 
   private async ensureSeeded(): Promise<void> {
     await this.seedPromise;
+  }
+
+  getCanonicalResourceUri(): string {
+    return `${this.config.publicBaseUrl}/mcp`;
+  }
+
+  /**
+   * Validates an RFC 8707 `resource` parameter against this server's canonical
+   * protected MCP resource URI (`${PUBLIC_BASE_URL}/mcp`).
+   * If omitted, returns the canonical resource URI for compatibility with
+   * clients that rely on protected-resource metadata discovery.
+   */
+  validateResource(resource?: string): string {
+    const canonical = this.getCanonicalResourceUri();
+    if (resource === undefined || resource.trim().length === 0) {
+      return canonical;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(resource.trim());
+    } catch {
+      throw new OAuthError('invalid_target', 'Invalid OAuth resource URI.', 400);
+    }
+
+    if (parsed.username || parsed.password || parsed.hash || parsed.search) {
+      throw new OAuthError(
+        'invalid_target',
+        'OAuth resource URI must not contain credentials, query strings, or fragments.',
+        400,
+      );
+    }
+
+    const normalized = parsed.toString().replace(/\/+$/, '');
+    if (normalized !== canonical) {
+      throw new OAuthError(
+        'invalid_target',
+        'Requested OAuth resource does not match this MyPlan MCP server.',
+        400,
+      );
+    }
+
+    return canonical;
   }
 
   getGoogleCallbackUri(): string {
@@ -76,6 +125,7 @@ export class OAuthService {
       issuer: base,
       authorization_endpoint: `${base}/oauth/authorize`,
       token_endpoint: `${base}/oauth/token`,
+      userinfo_endpoint: `${base}/oauth/userinfo`,
       revocation_endpoint: `${base}/oauth/revoke`,
       ...(this.config.oauthEnableDcr ? { registration_endpoint: `${base}/oauth/register` } : {}),
       response_types_supported: ['code'],
@@ -86,10 +136,61 @@ export class OAuthService {
     };
   }
 
+  /**
+   * OpenID Connect discovery metadata (honestly advertising only supported
+   * OAuth 2.1 + UserInfo capabilities — no fake JWT id_token signing claims).
+   */
+  getOpenIdConfiguration() {
+    const base = this.config.publicBaseUrl;
+    return {
+      issuer: base,
+      authorization_endpoint: `${base}/oauth/authorize`,
+      token_endpoint: `${base}/oauth/token`,
+      userinfo_endpoint: `${base}/oauth/userinfo`,
+      revocation_endpoint: `${base}/oauth/revoke`,
+      ...(this.config.oauthEnableDcr ? { registration_endpoint: `${base}/oauth/register` } : {}),
+      response_types_supported: ['code'],
+      grant_types_supported: ['authorization_code', 'refresh_token'],
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+      subject_types_supported: ['pairwise'],
+      scopes_supported: ALL_SCOPES,
+      claims_supported: ['sub', 'email', 'email_verified'],
+    };
+  }
+
+  /**
+   * Derives a stable, opaque subject identifier for public OIDC UserInfo responses
+   * so internal Firebase UIDs and Google account IDs are never exposed.
+   */
+  deriveOpaqueSubject(firebaseUid: string): string {
+    const digest = crypto
+      .createHmac('sha256', this.config.tokenSigningSecret)
+      .update(`myplan-oidc-sub:${firebaseUid}`, 'utf8')
+      .digest('hex')
+      .slice(0, 32);
+    return `mp_sub_${digest}`;
+  }
+
+  buildUserInfoResponse(user: AuthenticatedUser): {
+    sub: string;
+    email?: string;
+    email_verified?: boolean;
+  } {
+    const claims: { sub: string; email?: string; email_verified?: boolean } = {
+      sub: this.deriveOpaqueSubject(user.firebaseUid),
+    };
+    if (user.scopes.includes('email') && user.email) {
+      claims.email = user.email;
+      claims.email_verified = user.emailVerified === true;
+    }
+    return claims;
+  }
+
   getProtectedResourceMetadata() {
     const base = this.config.publicBaseUrl;
     return {
-      resource: `${base}/mcp`,
+      resource: this.getCanonicalResourceUri(),
       authorization_servers: [base],
       scopes_supported: ALL_SCOPES,
       bearer_methods_supported: ['header'],
@@ -97,7 +198,18 @@ export class OAuthService {
   }
 
   isRedirectUriAllowed(uri: string): boolean {
-    if (uri === 'http://127.0.0.1:6274/oauth/callback') return true;
+    if (typeof uri !== 'string' || uri.length === 0 || uri.length > 2048) {
+      return false;
+    }
+
+    // Block path-traversal, backslash confusion, and encoded dot/slash smuggling.
+    if (
+      uri.includes('..') ||
+      uri.includes('\\') ||
+      /%2e|%2f|%5c/i.test(uri)
+    ) {
+      return false;
+    }
 
     let parsed: URL;
     try {
@@ -106,16 +218,53 @@ export class OAuthService {
       return false;
     }
 
-    const isHttps = parsed.protocol === 'https:';
-    const isLocalLoopback =
-      this.config.nodeEnv !== 'production' &&
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost');
+    // Never permit embedded credentials, query parameters, or URL fragments in redirect URIs.
+    if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
+      return false;
+    }
 
-    if (!isHttps && !isLocalLoopback) return false;
-    if (this.config.nodeEnv !== 'production' && isLocalLoopback) return true;
+    // Explicit opt-in gate for approved development callbacks (exact string match only).
+    if (this.config.oauthEnableDevCallbacks) {
+      if (this.config.oauthDevRedirectUris.some((allowed) => uri === allowed)) {
+        return true;
+      }
+    }
 
-    return this.config.oauthAllowedRedirectPrefixes.some((prefix) => uri.startsWith(prefix));
+    // All standard redirect URIs must use HTTPS.
+    if (parsed.protocol !== 'https:') {
+      return false;
+    }
+
+    // Preferred exact-match HTTPS allowlist.
+    if (this.config.oauthAllowedRedirectUris.some((allowed) => uri === allowed)) {
+      return true;
+    }
+
+    // Legacy migration support for OAUTH_ALLOWED_REDIRECT_PREFIXES using strict
+    // origin equality and path-segment boundaries (never raw startsWith).
+    for (const prefix of this.config.oauthAllowedRedirectPrefixes) {
+      let prefixUrl: URL;
+      try {
+        prefixUrl = new URL(prefix);
+      } catch {
+        continue;
+      }
+      if (prefixUrl.protocol !== 'https:') continue;
+      if (parsed.origin !== prefixUrl.origin) continue;
+      if (parsed.port !== prefixUrl.port) continue;
+
+      if (parsed.pathname === prefixUrl.pathname) {
+        return true;
+      }
+      const boundaryPrefix = prefixUrl.pathname.endsWith('/')
+        ? prefixUrl.pathname
+        : `${prefixUrl.pathname}/`;
+      if (parsed.pathname.startsWith(boundaryPrefix)) {
+        return true;
+      }
+    }
+
+    return false;
   }
 
   async registerDynamicClient(input: {
@@ -132,6 +281,14 @@ export class OAuthService {
     await this.ensureSeeded();
     if (!this.config.oauthEnableDcr) {
       throw new OAuthError('invalid_request', 'Dynamic client registration is disabled.', 403);
+    }
+    const existingCount = await this.store.countClients();
+    if (existingCount >= this.config.oauthMaxClients) {
+      throw new OAuthError(
+        'temporarily_unavailable',
+        'Maximum dynamic client registration limit reached.',
+        429,
+      );
     }
     if (input.redirect_uris.length === 0) {
       throw new OAuthError('invalid_redirect_uri', 'At least one redirect_uri is required.');
@@ -165,7 +322,7 @@ export class OAuthService {
   }
 
   parseScopes(scopeStr?: string): OAuthScope[] {
-    if (!scopeStr || scopeStr.trim().length === 0) return [...ALL_SCOPES];
+    if (!scopeStr || scopeStr.trim().length === 0) return [...MCP_DATA_SCOPES];
     const requested = scopeStr
       .split(/\s+/)
       .map((s) => s.trim())
@@ -188,7 +345,7 @@ export class OAuthService {
     code_challenge_method: string;
     scope?: string;
     resource?: string;
-  }): Promise<{ client: RegisteredClient; scopes: OAuthScope[] }> {
+  }): Promise<{ client: RegisteredClient; scopes: OAuthScope[]; resource: string }> {
     await this.ensureSeeded();
     if (params.response_type !== 'code') {
       throw new OAuthError('unsupported_response_type', 'Only response_type=code is supported.');
@@ -206,14 +363,15 @@ export class OAuthService {
     }
 
     const matchesRegistered = client.redirectUris.some(
-      (allowed) => params.redirect_uri === allowed || params.redirect_uri.startsWith(allowed),
+      (allowed) => params.redirect_uri === allowed,
     );
     if (!matchesRegistered || !this.isRedirectUriAllowed(params.redirect_uri)) {
       throw new OAuthError('invalid_redirect_uri', 'redirect_uri is not allowed for this client.');
     }
 
+    const resource = this.validateResource(params.resource);
     const scopes = this.parseScopes(params.scope);
-    return { client, scopes };
+    return { client, scopes, resource };
   }
 
   /**
@@ -232,6 +390,7 @@ export class OAuthService {
     const googleState = crypto.randomBytes(32).toString('base64url');
     const browserNonce = crypto.randomBytes(32).toString('base64url');
 
+    const resource = this.validateResource(params.resource);
     await this.store.savePendingLogin({
       nonceHash: sha256Hex(browserNonce),
       clientId: params.clientId,
@@ -241,7 +400,7 @@ export class OAuthService {
       codeChallenge: params.codeChallenge,
       codeChallengeMethod: 'S256',
       scopes: params.scopes,
-      resource: params.resource,
+      resource,
       googleState,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
@@ -323,16 +482,53 @@ export class OAuthService {
     };
   }
 
+  /**
+   * Starts a Google Sign-In verification exclusively for reviewing a pending
+   * high-impact confirmation. Reuses the already-registered `/oauth/google/callback`
+   * redirect URI and forces account selection (`prompt=select_account`).
+   */
+  async startConfirmationGoogleVerification(
+    confirmationTokenHash: string,
+  ): Promise<{ googleAuthorizeUrl: string; browserNonce: string }> {
+    const googleState = crypto.randomBytes(32).toString('base64url');
+    const browserNonce = crypto.randomBytes(32).toString('base64url');
+
+    await this.store.savePendingLogin({
+      nonceHash: sha256Hex(browserNonce),
+      purpose: 'confirmation_review',
+      confirmationTokenHash,
+      clientId: 'myplan-confirmation-review',
+      clientName: 'MyPlan Confirmation',
+      redirectUri: this.getGoogleCallbackUri(),
+      clientState: googleState,
+      codeChallenge: '',
+      codeChallengeMethod: 'S256',
+      scopes: [],
+      googleState,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+
+    return {
+      googleAuthorizeUrl: this.buildGoogleAuthorizeUrl(googleState),
+      browserNonce,
+    };
+  }
+
   async completeGoogleCallback(
     googleState: string,
     cookieNonce: string,
     googleCode: string,
-  ): Promise<{ redirectUrl: string }> {
+  ): Promise<{
+    kind: 'oauth_connect' | 'confirmation_review';
+    redirectUrl?: string;
+    firebaseUid?: string;
+    confirmationTokenHash?: string;
+  }> {
     const pending = await this.store.consumePendingLogin(googleState, cookieNonce);
     if (!pending) {
       throw new OAuthError(
         'invalid_request',
-        'Invalid or expired OAuth state/nonce binding. Please reconnect from ChatGPT.',
+        'Invalid or expired OAuth state/nonce binding. Please retry.',
         400,
       );
     }
@@ -357,6 +553,17 @@ export class OAuthService {
       );
     }
 
+    if (pending.purpose === 'confirmation_review') {
+      if (!pending.confirmationTokenHash) {
+        throw new OAuthError('invalid_request', 'Missing confirmation binding.', 400);
+      }
+      return {
+        kind: 'confirmation_review',
+        firebaseUid: identity.firebaseUid,
+        confirmationTokenHash: pending.confirmationTokenHash,
+      };
+    }
+
     const rawCode = await this.issueAuthorizationCode({
       clientId: pending.clientId,
       redirectUri: pending.redirectUri,
@@ -364,6 +571,7 @@ export class OAuthService {
       scopes: pending.scopes,
       firebaseUid: identity.firebaseUid,
       email: identity.email,
+      emailVerified: identity.emailVerified === true,
       displayName: identity.displayName,
       resource: pending.resource,
     });
@@ -371,7 +579,7 @@ export class OAuthService {
     const target = new URL(pending.redirectUri);
     target.searchParams.set('code', rawCode);
     target.searchParams.set('state', pending.clientState);
-    return { redirectUrl: target.toString() };
+    return { kind: 'oauth_connect', redirectUrl: target.toString() };
   }
 
   /** Issues a short-lived, single-use authorization code bound to PKCE challenge & Firebase UID. */
@@ -382,10 +590,12 @@ export class OAuthService {
     scopes: OAuthScope[];
     firebaseUid: string;
     email: string;
+    emailVerified?: boolean;
     displayName: string | null;
     resource?: string;
   }): Promise<string> {
     const rawCode = generateOpaqueToken('mcp_code');
+    const resource = this.validateResource(input.resource);
     await this.store.saveAuthCode({
       codeHash: sha256Hex(rawCode),
       clientId: input.clientId,
@@ -395,8 +605,9 @@ export class OAuthService {
       scopes: input.scopes,
       firebaseUid: input.firebaseUid,
       email: input.email,
+      emailVerified: input.emailVerified === true,
       displayName: input.displayName,
-      resource: input.resource,
+      resource,
       expiresAt: Date.now() + this.config.authCodeTtlSeconds * 1000,
       used: false,
     });
@@ -429,8 +640,10 @@ export class OAuthService {
     clientId: string;
     firebaseUid: string;
     email: string;
+    emailVerified: boolean;
     displayName: string | null;
     scopes: OAuthScope[];
+    resource: string;
   }): Promise<TokenPairResponse> {
     const now = Date.now();
     const rawAccess = generateOpaqueToken('mpa');
@@ -444,8 +657,10 @@ export class OAuthService {
       clientId: input.clientId,
       firebaseUid: input.firebaseUid,
       email: input.email,
+      emailVerified: input.emailVerified === true,
       displayName: input.displayName,
       scopes: input.scopes,
+      resource: input.resource,
       expiresAt: now + this.config.accessTokenTtlSeconds * 1000,
       revoked: false,
     });
@@ -458,8 +673,10 @@ export class OAuthService {
       clientId: input.clientId,
       firebaseUid: input.firebaseUid,
       email: input.email,
+      emailVerified: input.emailVerified === true,
       displayName: input.displayName,
       scopes: input.scopes,
+      resource: input.resource,
       expiresAt: now + this.config.refreshTokenTtlSeconds * 1000,
       rotated: false,
       revoked: false,
@@ -480,6 +697,7 @@ export class OAuthService {
     client_secret?: string;
     redirect_uri: string;
     code_verifier: string;
+    resource?: string;
   }): Promise<TokenPairResponse> {
     await this.verifyClientCredentials(params.client_id, params.client_secret);
 
@@ -499,6 +717,18 @@ export class OAuthService {
       throw new OAuthError('invalid_grant', 'PKCE code_verifier verification failed.');
     }
 
+    const boundResource = this.validateResource(record.resource);
+    if (params.resource !== undefined && params.resource.trim().length > 0) {
+      const requestedResource = this.validateResource(params.resource);
+      if (requestedResource !== boundResource) {
+        throw new OAuthError(
+          'invalid_target',
+          'Requested resource does not match authorization code resource.',
+          400,
+        );
+      }
+    }
+
     const now = Date.now();
     const familyId = crypto.randomUUID();
     const linkId = record.linkId ?? `lnk_${crypto.randomUUID()}`;
@@ -509,8 +739,10 @@ export class OAuthService {
       clientId: record.clientId,
       firebaseUid: record.firebaseUid,
       email: record.email,
+      emailVerified: record.emailVerified === true,
       displayName: record.displayName,
       scopes: [...record.scopes],
+      resource: boundResource,
       createdAt: now,
       updatedAt: now,
       revoked: false,
@@ -523,8 +755,10 @@ export class OAuthService {
       clientId: accountLink.clientId,
       firebaseUid: accountLink.firebaseUid,
       email: accountLink.email,
+      emailVerified: accountLink.emailVerified === true,
       displayName: accountLink.displayName,
       scopes: accountLink.scopes,
+      resource: boundResource,
     });
   }
 
@@ -532,6 +766,7 @@ export class OAuthService {
     refresh_token: string;
     client_id: string;
     client_secret?: string;
+    resource?: string;
   }): Promise<TokenPairResponse> {
     await this.verifyClientCredentials(params.client_id, params.client_secret);
 
@@ -565,11 +800,24 @@ export class OAuthService {
       throw new OAuthError('invalid_grant', 'Connection has been revoked.', 401);
     }
 
+    const boundResource = this.validateResource(existing.resource ?? link.resource);
+    if (params.resource !== undefined && params.resource.trim().length > 0) {
+      const requestedResource = this.validateResource(params.resource);
+      if (requestedResource !== boundResource) {
+        throw new OAuthError(
+          'invalid_target',
+          'Requested resource does not match refresh token resource.',
+          400,
+        );
+      }
+    }
+
     // Ensure the linked Firebase user still exists and is not disabled.
     if (this.verifier) {
       try {
         const activeUser = await this.verifier.assertFirebaseUserActive(link.firebaseUid);
         link.email = activeUser.email || link.email;
+        link.emailVerified = Boolean(link.emailVerified) && activeUser.emailVerified === true;
         link.displayName = activeUser.displayName ?? link.displayName;
       } catch (err) {
         if (
@@ -585,6 +833,7 @@ export class OAuthService {
 
     await this.store.markRefreshTokenRotated(existing.tokenHash);
     link.updatedAt = Date.now();
+    link.resource = boundResource;
     await this.store.saveAccountLink(link);
 
     return this.mintTokenPair({
@@ -593,8 +842,10 @@ export class OAuthService {
       clientId: link.clientId,
       firebaseUid: link.firebaseUid,
       email: link.email,
+      emailVerified: link.emailVerified === true,
       displayName: link.displayName,
       scopes: link.scopes,
+      resource: boundResource,
     });
   }
 
@@ -606,7 +857,10 @@ export class OAuthService {
     return this.store.revokeAllForUser(firebaseUid, 'user_revoke_all');
   }
 
-  async validateAccessToken(rawToken: string): Promise<AuthenticatedUser | null> {
+  async validateAccessToken(
+    rawToken: string,
+    expectedResource?: string,
+  ): Promise<AuthenticatedUser | null> {
     const record = await this.store.getAccessToken(rawToken);
     if (!record) return null;
 
@@ -616,15 +870,24 @@ export class OAuthService {
       return null;
     }
 
+    // Strict RFC 8707 resource validation: reject missing or mismatched resource bindings.
+    const requiredResource = expectedResource ?? this.getCanonicalResourceUri();
+    const tokenResource = record.resource ?? link.resource;
+    if (!tokenResource || tokenResource !== requiredResource) {
+      return null;
+    }
+
     return {
       firebaseUid: link.firebaseUid,
       email: link.email,
+      emailVerified: link.emailVerified === true,
       displayName: link.displayName,
       scopes: record.scopes,
       clientId: record.clientId,
       tokenId: record.tokenId,
       familyId: record.familyId,
       linkId: link.linkId,
+      resource: tokenResource,
     };
   }
 }

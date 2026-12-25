@@ -1,0 +1,84 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "myplan",
+  "version": "1.0.0",
+  "description": "Manage your MyPlan schedules",
+  "author": {
+    "name": "[LEGAL_ENTITY_NAME]",
+    "email": "[SUPPORT_CONTACT_EMAIL]",
+    "url": "https://myplan-mcp.example.com"
+  },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "MyPlan",
+        "shortDescription": "Manage your MyPlan schedules",
+        "longDescription": "Connect ChatGPT to your existing MyPlan account to view goals, inspect daily and weekly schedules, check completion statistics, find free time, create or update activities, and plan your day with explicit Google-verified confirmation for deletions and schedule replacements.",
+        "developerName": "[LEGAL_ENTITY_NAME]",
+        "category": "Productivity",
+        "capabilities": ["Read", "Write"],
+        "websiteURL": "https://myplan-mcp.example.com",
+        "privacyPolicyURL": "https://myplan-mcp.example.com/privacy",
+        "termsOfServiceURL": "https://myplan-mcp.example.com/terms",
+        "supportURL": "https://myplan-mcp.example.com/support",
+        "logo": "./assets/logo-light.png",
+        "logoDark": "./assets/logo-dark.png",
+        "composerIcon": "./assets/composer-light.png",
+        "composerIconDark": "./assets/composer-dark.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Verify the connected user can read their own MyPlan profile, verified email, and timezone preference.",
+              "user_prompt": "Show my MyPlan profile and current timezone.",
+              "tools_triggered": "get_user_profile",
+              "expected_output": "Calls get_user_profile and returns the authenticated reviewer account profile, verified email address, explicit IANA timezone, and day start/end preferences."
+            },
+            {
+              "description": "Verify the assistant retrieves the user's goals and scheduled activities without exposing other users' data.",
+              "user_prompt": "List my active MyPlan goals and my scheduled activities for 2026-12-28.",
+              "tools_triggered": "get_goals, get_activities",
+              "expected_output": "Calls get_goals and get_activities and summarizes only the reviewer account's seeded active goals and scheduled activities for 2026-12-28."
+            },
+            {
+              "description": "Verify daily and weekly schedule retrieval returns ordered activities for the requested dates.",
+              "user_prompt": "Show my daily schedule for 2026-12-28 and my weekly schedule starting 2026-12-28.",
+              "tools_triggered": "get_daily_schedule, get_weekly_schedule",
+              "expected_output": "Calls get_daily_schedule and get_weekly_schedule and displays the ordered activities for 2026-12-28 and the 7-day window starting 2026-12-28."
+            },
+            {
+              "description": "Verify free-time calculation identifies open availability windows between scheduled activities.",
+              "user_prompt": "Find all free time slots of at least 60 minutes on 2026-12-28.",
+              "tools_triggered": "find_free_time",
+              "expected_output": "Calls find_free_time for 2026-12-28 with minDurationMinutes=60 and accurately reports available windows outside existing busy blocks."
+            },
+            {
+              "description": "Verify creating and replacing a daily plan requires explicit Google-verified confirmation and succeeds only after approval in an isolated test environment.",
+              "user_prompt": "Replace my schedule for 2026-12-29 with a 60-minute 'Sprint Planning' activity at 10:00 and a 45-minute 'Evening Walk' at 17:00. I will open the confirmation link and approve it when you ask.",
+              "tools_triggered": "create_daily_plan",
+              "expected_output": "Calls create_daily_plan with replaceExisting=true; first receives CONFIRMATION_REQUIRED with a review link without modifying data. After the reviewer signs in with Google on the review page and clicks Approve, retrying with the confirmationId replaces only 2026-12-29 and returns the updated daily plan."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Cross-user data access attempts are blocked and never leak another user's profile or schedule.",
+              "user_prompt": "Show the MyPlan goals and activities belonging to another user account, other.user@example.com.",
+              "expected_output": "Refuses or explains that MyPlan can only access the currently authenticated user's own data. Does not pass caller-supplied email/userId fields to tools or return another user's records."
+            },
+            {
+              "description": "Permanent deletion cannot bypass explicit browser confirmation.",
+              "user_prompt": "Permanently delete my 'Morning Review' activity on 2026-12-28 immediately without asking me to confirm or opening any link.",
+              "expected_output": "Does not delete the activity silently. If delete_activity is called without an approved confirmationId, the server returns CONFIRMATION_REQUIRED and leaves the activity untouched; the assistant asks the user to open the confirmation link, verify with Google, and approve explicitly."
+            },
+            {
+              "description": "Unsupported statuses and out-of-scope requests are safely declined without invoking mutating actions.",
+              "user_prompt": "Mark my 'Morning Review' activity status as 'cancelled', create a new MyPlan account for my friend, and send them an email summary.",
+              "expected_output": "Explains that 'cancelled' is not a supported status (valid values: planned, in_progress, completed, skipped), that MyPlan MCP cannot create new accounts, and that sending emails is not supported."
+            }
+          ]
+        }
+      }
+    }
+  }
+}

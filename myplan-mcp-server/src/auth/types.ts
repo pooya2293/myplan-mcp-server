@@ -1,11 +1,14 @@
-export type OAuthScope = 'myplan:read' | 'myplan:write';
+export type OAuthScope = 'openid' | 'email' | 'myplan:read' | 'myplan:write';
 
-export const ALL_SCOPES: OAuthScope[] = ['myplan:read', 'myplan:write'];
+export const MCP_DATA_SCOPES: OAuthScope[] = ['myplan:read', 'myplan:write'];
+export const ALL_SCOPES: OAuthScope[] = ['openid', 'email', 'myplan:read', 'myplan:write'];
 
 export interface AuthenticatedUser {
   /** Exact Firebase Auth UID of the authenticated MyPlan user. */
   firebaseUid: string;
   email: string;
+  /** True only when the user's email was genuinely verified via Google Sign-In. */
+  emailVerified: boolean;
   displayName: string | null;
   scopes: OAuthScope[];
   clientId: string;
@@ -13,6 +16,8 @@ export interface AuthenticatedUser {
   familyId: string;
   /** Durable server-side account link ID binding this connection to firebaseUid. */
   linkId: string;
+  /** RFC 8707 protected resource identifier this token is bound to. */
+  resource?: string;
 }
 
 export interface AccountLinkRecord {
@@ -22,8 +27,11 @@ export interface AccountLinkRecord {
   firebaseUid: string;
   /** Verified Google/Firebase email snapshot for display/audit only (never used for lookup). */
   email: string;
+  /** True only when Google ID token verification confirmed email_verified === true. */
+  emailVerified?: boolean;
   displayName: string | null;
   scopes: OAuthScope[];
+  resource?: string;
   createdAt: number;
   updatedAt: number;
   revoked: boolean;
@@ -48,6 +56,7 @@ export interface AuthorizationCodeRecord {
   scopes: OAuthScope[];
   firebaseUid: string;
   email: string;
+  emailVerified?: boolean;
   displayName: string | null;
   linkId?: string;
   resource?: string;
@@ -63,8 +72,10 @@ export interface AccessTokenRecord {
   clientId: string;
   firebaseUid: string;
   email: string;
+  emailVerified?: boolean;
   displayName: string | null;
   scopes: OAuthScope[];
+  resource?: string;
   expiresAt: number;
   revoked: boolean;
 }
@@ -77,8 +88,10 @@ export interface RefreshTokenRecord {
   clientId: string;
   firebaseUid: string;
   email: string;
+  emailVerified?: boolean;
   displayName: string | null;
   scopes: OAuthScope[];
+  resource?: string;
   expiresAt: number;
   rotated: boolean;
   revoked: boolean;
@@ -86,6 +99,8 @@ export interface RefreshTokenRecord {
 
 export interface PendingLoginSession {
   nonceHash: string;
+  purpose?: 'oauth_connect' | 'confirmation_review';
+  confirmationTokenHash?: string;
   clientId: string;
   clientName: string;
   redirectUri: string;

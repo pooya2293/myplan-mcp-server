@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { ZodError } from 'zod';
 import { EntityNotFoundError, OwnershipViolationError } from '../firebase/repository.js';
 import { SchemaNotConfiguredError } from '../firebase/schema.mapping.js';
@@ -7,7 +8,10 @@ import {
   PermissionDeniedError,
   type PermissionCategory,
 } from '../permissions/policy.js';
-import { IdempotencyConflictError } from '../validation/idempotency.js';
+import {
+  IdempotencyConflictError,
+  IdempotencyInProgressError,
+} from '../validation/idempotency.js';
 import {
   CreateActivityInputSchema,
   CreateDailyPlanInputSchema,
@@ -22,6 +26,7 @@ import {
   SetUserTimezoneInputSchema,
   UpdateActivityInputSchema,
 } from '../validation/schemas.js';
+import { TOOL_OUTPUT_SCHEMAS } from './outputSchemas.js';
 import {
   runFindFreeTime,
   runGetActivities,
@@ -40,15 +45,38 @@ import {
   runUpdateActivity,
 } from './writeTools.js';
 
+const READ_ONLY_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+const WRITE_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  openWorldHint: false,
+};
+
+const DESTRUCTIVE_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  openWorldHint: false,
+};
+
 function toMcpResponse(envelope: McpToolEnvelope, isError = false) {
+  const content = [
+    {
+      type: 'text' as const,
+      text: JSON.stringify(envelope, null, 2),
+    },
+  ];
+  if (isError) {
+    return { isError: true, content };
+  }
   return {
-    isError,
-    content: [
-      {
-        type: 'text' as const,
-        text: JSON.stringify(envelope, null, 2),
-      },
-    ],
+    isError: false,
+    content,
+    structuredContent: envelope as unknown as Record<string, unknown>,
   };
 }
 
@@ -67,6 +95,7 @@ function handleToolError(
           code: err.code,
           message: err.message,
           confirmationId: err.confirmationId,
+          ...(err.confirmationUrl ? { confirmationUrl: err.confirmationUrl } : {}),
           expiresAt: err.expiresAt,
           summary: err.summary,
         },
@@ -78,6 +107,7 @@ function handleToolError(
     err instanceof PermissionDeniedError ||
     err instanceof SchemaNotConfiguredError ||
     err instanceof IdempotencyConflictError ||
+    err instanceof IdempotencyInProgressError ||
     err instanceof EntityNotFoundError ||
     err instanceof OwnershipViolationError
   ) {
@@ -109,7 +139,7 @@ function handleToolError(
       permissionCategory,
       error: {
         code: 'INTERNAL_ERROR',
-        message: err instanceof Error ? err.message : 'Unexpected tool execution failure.',
+        message: 'Unexpected tool execution failure.',
       },
     },
     true,
@@ -117,8 +147,9 @@ function handleToolError(
 }
 
 /**
- * Registers all 12 MyPlan MCP tools on the provided McpServer instance,
- * permanently binding every invocation to the verified request's Firebase UID.
+ * Registers all 12 MyPlan MCP tools using `registerTool` with explicit
+ * annotations and output schemas, permanently binding every invocation to the
+ * verified request's Firebase UID.
  */
 export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext): void {
   const wrap = <T>(
@@ -148,87 +179,154 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
     };
   };
 
-  server.tool(
+  server.registerTool(
     'get_user_profile',
-    'Read the authenticated MyPlan user profile, verified OAuth email, and explicit IANA timezone.',
-    GetUserProfileInputSchema.shape,
+    {
+      title: 'Get User Profile',
+      description:
+        'Read the authenticated MyPlan user profile, verified OAuth email, and explicit IANA timezone.',
+      inputSchema: GetUserProfileInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_user_profile.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_user_profile', 'READ_ONLY', runGetUserProfile),
   );
 
-  server.tool(
+  server.registerTool(
     'get_goals',
-    'List goals belonging to the authenticated MyPlan user.',
-    GetGoalsInputSchema.shape,
+    {
+      title: 'Get Goals',
+      description: 'List goals belonging to the authenticated MyPlan user.',
+      inputSchema: GetGoalsInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_goals.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_goals', 'READ_ONLY', runGetGoals),
   );
 
-  server.tool(
+  server.registerTool(
     'get_activities',
-    'Query activities belonging to the authenticated MyPlan user.',
-    GetActivitiesInputSchema.innerType().shape,
+    {
+      title: 'Get Activities',
+      description: 'Query activities belonging to the authenticated MyPlan user.',
+      inputSchema: GetActivitiesInputSchema.innerType(),
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_activities.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_activities', 'READ_ONLY', runGetActivities),
   );
 
-  server.tool(
+  server.registerTool(
     'get_daily_schedule',
-    'Get the daily plan and ordered activities for a specific YYYY-MM-DD date.',
-    GetDailyScheduleInputSchema.shape,
+    {
+      title: 'Get Daily Schedule',
+      description: 'Get the daily plan and ordered activities for a specific YYYY-MM-DD date.',
+      inputSchema: GetDailyScheduleInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_daily_schedule.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_daily_schedule', 'READ_ONLY', runGetDailySchedule),
   );
 
-  server.tool(
+  server.registerTool(
     'get_weekly_schedule',
-    'Get a 7-day schedule starting at weekStartDate (YYYY-MM-DD).',
-    GetWeeklyScheduleInputSchema.shape,
+    {
+      title: 'Get Weekly Schedule',
+      description: 'Get a 7-day schedule starting at weekStartDate (YYYY-MM-DD).',
+      inputSchema: GetWeeklyScheduleInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_weekly_schedule.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_weekly_schedule', 'READ_ONLY', runGetWeeklySchedule),
   );
 
-  server.tool(
+  server.registerTool(
     'get_statistics',
-    'Calculate activity completion statistics between dateFrom and dateTo.',
-    GetStatisticsInputSchema.innerType().shape,
+    {
+      title: 'Get Statistics',
+      description: 'Calculate activity completion statistics between dateFrom and dateTo.',
+      inputSchema: GetStatisticsInputSchema.innerType(),
+      outputSchema: TOOL_OUTPUT_SCHEMAS.get_statistics.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('get_statistics', 'READ_ONLY', runGetStatistics),
   );
 
-  server.tool(
+  server.registerTool(
     'find_free_time',
-    'Find open time windows on a specific date based on existing scheduled activities.',
-    FindFreeTimeInputSchema.innerType().shape,
+    {
+      title: 'Find Free Time',
+      description: 'Find open time windows on a specific date based on existing scheduled activities.',
+      inputSchema: FindFreeTimeInputSchema.innerType(),
+      outputSchema: TOOL_OUTPUT_SCHEMAS.find_free_time.shape,
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
     wrap('find_free_time', 'READ_ONLY', runFindFreeTime),
   );
 
-  server.tool(
+  server.registerTool(
     'set_user_timezone',
-    'Update the authenticated user explicit IANA timezone preference (default: Asia/Tehran).',
-    SetUserTimezoneInputSchema.shape,
+    {
+      title: 'Set User Timezone',
+      description: 'Update the authenticated user explicit IANA timezone preference (default: Asia/Tehran).',
+      inputSchema: SetUserTimezoneInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.set_user_timezone.shape,
+      annotations: WRITE_ANNOTATIONS,
+    },
     wrap('set_user_timezone', 'SCHEDULING_WRITE', runSetUserTimezone),
   );
 
-  server.tool(
+  server.registerTool(
     'create_activity',
-    'Create a scheduled activity for the authenticated MyPlan user (idempotencyKey required).',
-    CreateActivityInputSchema.innerType().shape,
+    {
+      title: 'Create Activity',
+      description: 'Create a scheduled activity for the authenticated MyPlan user (idempotencyKey required).',
+      inputSchema: CreateActivityInputSchema.innerType(),
+      outputSchema: TOOL_OUTPUT_SCHEMAS.create_activity.shape,
+      annotations: WRITE_ANNOTATIONS,
+    },
     wrap('create_activity', 'SCHEDULING_WRITE', runCreateActivity),
   );
 
-  server.tool(
+  server.registerTool(
     'update_activity',
-    'Update an existing activity using Android-verified statuses (planned, in_progress, completed, skipped). Use delete_activity to remove an activity.',
-    UpdateActivityInputSchema.innerType().shape,
+    {
+      title: 'Update Activity',
+      description:
+        'Update an existing activity using Android-verified statuses (planned, in_progress, completed, skipped). Use delete_activity to remove an activity.',
+      inputSchema: UpdateActivityInputSchema.innerType(),
+      outputSchema: TOOL_OUTPUT_SCHEMAS.update_activity.shape,
+      annotations: WRITE_ANNOTATIONS,
+    },
     wrap('update_activity', 'SCHEDULING_WRITE', runUpdateActivity),
   );
 
-  server.tool(
+  server.registerTool(
     'delete_activity',
-    'Permanently delete a scheduled activity and linked schedule records. Always requires explicit user confirmation.',
-    DeleteActivityInputSchema.shape,
+    {
+      title: 'Delete Activity',
+      description:
+        'Permanently delete a scheduled activity and linked schedule records. Always requires explicit user confirmation.',
+      inputSchema: DeleteActivityInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.delete_activity.shape,
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
     wrap('delete_activity', 'HIGH_IMPACT', runDeleteActivity),
   );
 
-  server.tool(
+  // Conditionally destructive: when replaceExisting=true, existing scheduleBlocks
+  // for the target date are hard-deleted and replaced (guarded by HIGH_IMPACT confirmation).
+  // Classified conservatively with destructiveHint=true without changing the tool contract.
+  server.registerTool(
     'create_daily_plan',
-    'Create a daily plan with activities. Setting replaceExisting=true requires explicit user confirmation.',
-    CreateDailyPlanInputSchema.shape,
+    {
+      title: 'Create Daily Plan',
+      description:
+        'Create a daily plan with activities. Setting replaceExisting=true deletes existing scheduled activities for that date and requires explicit user confirmation.',
+      inputSchema: CreateDailyPlanInputSchema,
+      outputSchema: TOOL_OUTPUT_SCHEMAS.create_daily_plan.shape,
+      annotations: DESTRUCTIVE_ANNOTATIONS,
+    },
     wrap('create_daily_plan', 'SCHEDULING_WRITE', runCreateDailyPlan),
   );
 }

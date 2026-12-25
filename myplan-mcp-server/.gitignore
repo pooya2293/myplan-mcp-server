@@ -8,4 +8,5 @@ dist/
 *.pem
 *.key
 coverage/
+release/
 *.log

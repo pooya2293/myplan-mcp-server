@@ -149,7 +149,6 @@ export const UpdateActivityInputSchema = z
     category: z.string().trim().max(80).nullable().optional(),
     goalId: z.string().min(1).max(128).nullable().optional(),
     idempotencyKey: IdempotencyKeySchema,
-    confirmationId: z.string().min(1).max(128).optional(),
   })
   .strict()
   .refine(

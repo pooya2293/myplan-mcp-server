@@ -10,6 +10,8 @@ function escapeHtml(value: string): string {
 }
 
 const SCOPE_LABELS: Record<OAuthScope, string> = {
+  openid: 'Verify your connected MyPlan identity using an opaque identifier',
+  email: 'Read your verified email address for account identification',
   'myplan:read': 'Read your MyPlan profile, goals, schedules, and statistics',
   'myplan:write': 'Create, update, and delete MyPlan activities (permanent deletions require confirmation)',
 };

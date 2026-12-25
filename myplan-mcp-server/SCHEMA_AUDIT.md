@@ -1,11 +1,11 @@
-# MyPlan Schema Audit (Phase 1 — Verified Complete)
+# MyPlan Schema Audit & Collection Configuration
 
-**Status:** All Firestore paths, field names, types, sync/outbox rules, date/time formats, AM/PM split rules, cross-collection linkages, project ID, and named Firestore database ID are **fully verified**. `MYPLAN_SCHEMA_MAPPING.configured` is **`true`** and `.env.example` sets `MYPLAN_SCHEMA_VERIFIED=true`.
+**Runtime Enforcement Note:** `MYPLAN_SCHEMA_MAPPING` in `src/firebase/schema.mapping.ts` defines the static Android schema contract derived from the 7 inspected Android files below. It does **not** automatically enable production Firestore access. The single authoritative runtime gate is **`MYPLAN_SCHEMA_VERIFIED`** (default `false` in `src/config/env.ts` and `.env.example`). While `MYPLAN_SCHEMA_VERIFIED=false`, all `FirestoreMyPlanRepository` operations fail closed with `SCHEMA_NOT_CONFIGURED`, `/health` reports `schemaConfigured: false`, and `/ready` returns `503` (`reason: "schema_not_verified"`).
 
 - **Firebase project ID:** `gen-lang-client-0244131360`
 - **Android package:** `com.aistudio.sketchbook.qrxmzk`
 - **Firestore database ID:** `ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307` (from `app/src/main/res/values/firebase_applet_config.xml`, referenced by `FirestoreWellnessDataSource.kt:332` and `UserProfileRepository.kt:90`)
-- **Inspected files (7):**
+- **Inspected Android source references (7):**
   1. `firestore.rules`
   2. `app/src/main/java/com/example/data/repository/FirestoreWellnessDataSource.kt`
   3. `app/src/main/java/com/example/data/repository/SyncOutboxCoordinator.kt`
@@ -14,29 +14,31 @@
   6. `app/src/main/java/com/example/data/repository/WellnessRepository.kt`
   7. `app/src/main/res/values/firebase_applet_config.xml`
 
+> **Security Rules Limitation:** The live deployed `firestore.rules` file is **not** present in this workspace/repository. While the Android contract assumes default-deny on unknown top-level paths and UID-scoped rules under `users/{userId}`, the currently deployed production ruleset cannot be independently verified from this repository and must be checked directly in Firebase Console before enabling production traffic.
+
 ---
 
-## 1. Newly Verified Details from `WellnessRepository.kt` & `strings.xml`
+## 1. Android Schedule & Field Rules
 
 - **`dateKey` format:** ISO-8601 **`YYYY-MM-DD`** (`LocalDate.now().toString()`), e.g., `"2026-12-23"`.
-- **`startTime` / `endTime` format:** 24-hour **`HH:mm`** (`minsToHHMM` / `toMins24`, e.g., `"00:25"`, `"06:45"`, `"12:00"`, `"23:10"`). End-of-day times may reach **`"24:00"`** (`coerceAtMost(1440)` in manual/goal focus sessions). No 12-hour AM/PM string format is used.
+- **`startTime` / `endTime` format:** 24-hour **`HH:mm`** (`minsToHHMM` / `toMins24`, e.g., `"00:25"`, `"06:45"`, `"12:00"`, `"23:10"`). End-of-day times may reach **`"24:00"`**.
 - **Noon splitting (`splitBlocksForRange`):**
   - `endM <= 720` → single doc `${baseId}-am` (`periodName: "AM"`)
   - `startM >= 720` → single doc `${baseId}-pm` (`periodName: "PM"`)
   - Crosses `12:00` (`startM < 720 && endM > 720`) → two docs: `${baseId}-am` (`startTime..12:00`) and `${baseId}-pm` (`12:00..endTime`)
 - **Cross-collection linkage:**
-  - **Standalone custom activity** (`goalId == null`): creates `scheduleBlocks` (`${dateKey}_custom-${nanos}-am/-pm`) and `upcomingActivities` (`act-${uid}`, `linkedBlockId = firstBlock.id`). No `scheduledActivities` doc.
-  - **Goal-linked activity** (`goalId != null`): creates canonical `goalActivities` (`gact-${UUID}`), `scheduledActivities` (`sa-${UUID}`, `activityId`, `date = dateKey`, `startTime`, `endTime`, `linkedBlockBaseId = ${dateKey}_goal-sched-${UUID}`), `scheduleBlocks` (`${baseId}-am/-pm` with `activityId`, `goalId`, `scheduledActivityId`), and `upcomingActivities` (`act-${baseId}` with `linkedBlockId`, `activityId`, `goalId`, `scheduledActivityId`).
-  - **Manual focus session:** `scheduleBlocks` (`${dateKey}_manual-focus-${nanos}`, `manualFocus: true`), no `upcomingActivity` or `scheduledActivity`.
-  - **Deletion cascade (`skipOrDeleteScheduleBlock`):** hard-deletes the block and sibling `-am`/`-pm` segments sharing `baseId` on the same `dateKey`, linked `upcomingActivities`, and linked `scheduledActivities`, while **preserving** the canonical `goalActivities` template.
-- **Goal hierarchy limit:** `WellnessRepository.MAX_GOAL_HIERARCHY_LEVEL = 3` (app-level limit; `firestore.rules` permits levels `1..5`).
-- **`strings.xml` finding:** Contains UI strings only (`app_name = "Sketchbook"`, notification prompts, sync labels, editor/stats/sleep strings). **Does NOT contain `firestore_database_id`.**
+  - **Standalone custom activity** (`goalId == null`): creates `scheduleBlocks` (`${dateKey}_custom-${nanos}-am/-pm`) and `upcomingActivities` (`act-${uid}`, `linkedBlockId = firstBlock.id`).
+  - **Goal-linked activity** (`goalId != null`): creates canonical `goalActivities` (`gact-${UUID}`), `scheduledActivities` (`sa-${UUID}`), `scheduleBlocks`, and `upcomingActivities`.
+  - **Deletion cascade (`deleteActivity`):** hard-deletes the block, sibling `-am`/`-pm` segments sharing `baseId` on the same `dateKey`, linked `upcomingActivities`, and linked `scheduledActivities`, while **preserving** the canonical `goalActivities` template.
+  - **Plan replacement (`createDailyPlan` with `replaceExisting: true`):** hard-deletes target-date `scheduleBlocks`, linked `upcomingActivities`, and unreferenced `scheduledActivities` without touching other dates, other users, or canonical `goalActivities` templates.
+- **Goal hierarchy limit:** `WellnessRepository.MAX_GOAL_HIERARCHY_LEVEL = 3` (app-level limit; rules permit `1..5`).
+- **`strings.xml` finding:** Contains UI strings only; does **not** contain `firestore_database_id`.
 
 ---
 
-## 2. Verified Firestore Schema (All 10 Paths)
+## 2. Android User-Scoped Firestore Schema (10 Paths)
 
-Global rules: default-deny; every path requires `request.auth.uid == userId` and `isValidId(id)` (`^[a-zA-Z0-9_\-]+$`, 1–128 chars). Explicit `null` values are forbidden (omit on create, `FieldValue.delete()` on update). `userId` and `createdAt` are immutable on update. Deletes are hard deletes chunked at `350` ops.
+Every Android path is scoped under `users/{userId}` with `userId == request.auth.uid` and `isValidId(id)` (`^[a-zA-Z0-9_\-]+$`, 1–128 chars). Explicit `null` values are forbidden (omit on create, `FieldValue.delete()` on update). `userId` and `createdAt` are immutable on update. Deletes are hard deletes chunked at `350` ops.
 
 | Collection Path | Doc ID | Required Fields | Optional Fields | Immutable on Update |
 |---|---|---|---|---|
@@ -55,22 +57,30 @@ Room-to-Firestore renames: `isCompleted → completed`, `isFocusPaused → focus
 
 ---
 
-## 3. Resolved Product & Security Decisions
+## 3. MCP Server-Only Top-Level Collections (Named DB Only)
 
-| Decision | Implemented Resolution |
-|---|---|
-| Cancellation vs Deletion | Removed unsupported `cancelled` status from `ActivityStatus`, Zod schemas, codec, and `update_activity`. Valid statuses strictly match `firestore.rules`: `planned` (`SCHEDULED`), `in_progress` (`IN_PROGRESS`), `completed` (`COMPLETED`), `skipped` (`MISSED`). |
-| Explicit Deletion | Added dedicated `delete_activity` tool (`HIGH_IMPACT`, always requires explicit single-use `confirmationId`). `FirestoreMyPlanRepository.deleteActivity` hard-deletes split `-am`/`-pm` blocks + linked `upcomingActivities` + linked `scheduledActivities` in 350-op chunks while preserving `goalActivities`. |
-| Email Source | Email is taken exclusively from verified Firebase/Google OAuth identity (`ctx.auth.email` / `firebase.auth.getUser(uid).email`). Caller-supplied `email` / `userId` / `uid` fields are rejected by `.strict()` Zod schemas. |
-| Timezone Policy | Never inferred from `settings/main.locationName`. Managed via server-side per-UID `UserTimezoneStore` with explicit IANA validation (`Intl.DateTimeFormat`). Initial default is `Asia/Tehran`; users can change it via `set_user_timezone`. Production Firestore rules/schema remain untouched. |
+All MCP operational collections are initialized strictly from the single `firebase.db` instance created with `getFirestore(app, databaseId)` targeting **`ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307`** (never `(default)`). None modify Android `users/{uid}` documents, and no migration is required.
+
+| Collection | Store | Keying & Stored Data | Access Assumption | Expiration & Cleanup |
+|---|---|---|---|---|
+| `mcp_confirmations` | `FirestoreConfirmationStore` | Doc ID = SHA-256 of confirmation token; stores owner UID, tool, payload hash, display summary, status, timestamps. | Server-only (Admin SDK); expected default-deny for clients. | TTL `CONFIRMATION_TOKEN_TTL_SECONDS` (default `300s`); purged every 5 min via `purgeExpired()`. |
+| `mcp_confirmation_auth_sessions` | `FirestoreConfirmationStore` | Doc ID = SHA-256 of session cookie; stores CSRF token, owner UID, confirmation hash, expiry. | Server-only (Admin SDK); expected default-deny for clients. | TTL `CONFIRMATION_TOKEN_TTL_SECONDS` (default `300s`); deleted on submit/expiry and purged every 5 min. |
+| `mcp_rate_limits` | `FirestoreRateLimitStore` | Doc ID = SHA-256 of `(bucket, clientKey, windowStart)`; stores counter and window expiry only (no raw IPs). | Server-only (Admin SDK); expected default-deny for clients. | Fixed window expiry (`60s` or `3600s`); purged every 5 min via `purgeExpired()`. |
+| `mcp_user_preferences` | `FirestoreUserTimezoneStore` | Doc ID = validated Firebase UID; stores `{ firebaseUid, timezone, updatedAt }`. | Server-only (Admin SDK); expected default-deny for clients. | Persistent per-user preference (default `Asia/Tehran` when absent); no TTL expiration. |
+| `mcp_idempotency_keys` | `FirestoreIdempotencyStore` | Doc ID = SHA-256 of `(firebaseUid, toolName, idempotencyKey)`; stores status (`in_progress`/`completed`), 60s lease, payload hash, cached result. | Server-only (Admin SDK); expected default-deny for clients. | 60s lease on `in_progress` (released on error); `IDEMPOTENCY_TTL_SECONDS` (default `3600s`) on `completed`; purged every 5 min. |
+| `mcp_oauth_*` (6 collections) | `FirestoreOAuthStore` | `clients`, `pending_logins`, `auth_codes`, `account_links`, `access_tokens`, `refresh_tokens` (SHA-256 hashed tokens/codes/nonces + RFC 8707 `resource`). | Server-only (Admin SDK); expected default-deny for clients. | Configured TTLs (`AUTH_CODE_TTL_SECONDS`, `ACCESS_TOKEN_TTL_SECONDS`, `REFRESH_TOKEN_TTL_SECONDS`); purged every 5 min. |
 
 ---
 
-## 4. Named Database Initialization & Live Credential Note
+## 4. Resolved Product & Security Decisions
 
-- `src/firebase/admin.ts` enforces strict matching against project `gen-lang-client-0244131360` and named database `ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307` via `getFirestore(app, databaseId)`.
-- Omitting `FIRESTORE_DATABASE_ID` resolves to `ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307` (never falls back to `(default)`).
-- Explicitly setting `(default)`, a different database ID, a different project ID, or a service account from another project throws an error immediately on startup.
-- **Deployment requirement:** Local SDK initialization is verified with `db.databaseId === "ai-studio-android-9401f600-176b-4735-b10e-9a3a58dd2307"` and `db.projectId === "gen-lang-client-0244131360"`. Live network access to production Firestore requires deploying with valid credentials (Application Default Credentials or a secret-injected service account) for project `gen-lang-client-0244131360`.
+| Decision | Implemented Resolution |
+|---|---|
+| Cancellation vs Deletion | Removed unsupported `cancelled` status from `update_activity`. Valid statuses match `firestore.rules`: `planned`, `in_progress`, `completed`, `skipped`. |
+| Explicit Deletion | Dedicated `delete_activity` tool (`HIGH_IMPACT`, `destructiveHint: true`, always requires single-use Google-verified confirmation). |
+| Email Source | Verified Firebase/Google OAuth identity only (`ctx.auth.email` / `firebase.auth.getUser(uid).email`). Caller-supplied `email` / `userId` / `uid` fields are rejected. |
+| Timezone Policy | Never inferred from `settings/main.locationName`. Stored in isolated `mcp_user_preferences` collection via `FirestoreUserTimezoneStore` (default `Asia/Tehran`). |
+| Named Database Enforcement | `src/firebase/admin.ts` requires explicit `FIRESTORE_DATABASE_ID` in production, rejects `(default)` or mismatched IDs/project IDs, and validates `db.databaseId` and `projectId` immediately after initialization. |
+| Schema Gate Consistency | `MYPLAN_SCHEMA_VERIFIED` (`config.schemaVerified`, default `false`) is enforced directly inside `FirestoreMyPlanRepository.requireReady()` as well as `/health` and `/ready`. |
 
 *(Do **not** commit service account keys, `.env`, or keystores.)*

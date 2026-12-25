@@ -20,7 +20,7 @@ export async function runSetUserTimezone(rawInput: unknown, ctx: ToolExecutionCo
     payload: { timezone },
     run: async () => ({
       uid: ctx.auth.firebaseUid,
-      timezone: ctx.deps.timezones.set(ctx.auth.firebaseUid, timezone),
+      timezone: await ctx.deps.timezones.set(ctx.auth.firebaseUid, timezone),
     }),
   });
 
@@ -51,10 +51,16 @@ export async function runCreateActivity(rawInput: unknown, ctx: ToolExecutionCon
   };
 }
 
+function formatMinutes(minutes: number): string {
+  const hh = Math.floor(minutes / 60);
+  const mm = minutes % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
 export async function runUpdateActivity(rawInput: unknown, ctx: ToolExecutionContext) {
   assertScope(ctx.auth.scopes, 'update_activity');
   const input = UpdateActivityInputSchema.parse(rawInput);
-  const { idempotencyKey, confirmationId: _unusedConfirmation, ...payload } = input;
+  const { idempotencyKey, ...payload } = input;
   const effectiveCategory = resolveEffectiveCategory('update_activity', input);
 
   const { result, deduplicated } = await ctx.deps.idempotency.executeOnce({
@@ -78,15 +84,42 @@ export async function runDeleteActivity(rawInput: unknown, ctx: ToolExecutionCon
   const { idempotencyKey, confirmationId, ...payload } = input;
   const effectiveCategory = resolveEffectiveCategory('delete_activity', input);
 
+  // Verify target exists strictly under the authenticated user before creating a challenge,
+  // so the user sees the exact activity being permanently deleted.
+  const userActivities = await ctx.deps.repository.getActivities(ctx.auth.firebaseUid, {
+    ...(payload.date ? { dateFrom: payload.date, dateTo: payload.date } : {}),
+    limit: 200,
+  });
+  const targetActivity = userActivities.find((item) => item.id === payload.activityId);
+
+  const targetTitle = targetActivity
+    ? `${targetActivity.title} (${formatMinutes(targetActivity.startMinutes)}–${formatMinutes(targetActivity.startMinutes + targetActivity.durationMinutes)})`
+    : payload.activityId;
+  const targetDate = targetActivity?.date ?? payload.date;
+
+  const summary = targetDate
+    ? `Permanently delete "${targetTitle}" on ${targetDate} and its linked schedule records.`
+    : `Permanently delete "${targetTitle}" and its linked schedule records.`;
+
   // Permanent deletion ALWAYS requires an explicit, single-use user-approved confirmationId.
-  ctx.deps.confirmations.requireOrConsume({
+  await ctx.deps.confirmations.requireOrConsume({
     firebaseUid: ctx.auth.firebaseUid,
     toolName: 'delete_activity',
     canonicalPayload: payload,
     confirmationId,
-    summary: payload.date
-      ? `Permanently delete activity "${payload.activityId}" on ${payload.date} and any linked schedule records`
-      : `Permanently delete activity "${payload.activityId}" and any linked schedule records`,
+    summary,
+    details: {
+      operationTitle: 'Permanently Delete Activity',
+      actionType: 'delete_activity',
+      targetLabel: targetTitle,
+      ...(targetDate ? { targetDate } : {}),
+      targetId: payload.activityId,
+      consequences: [
+        'This activity and any linked split AM/PM blocks will be permanently deleted.',
+        'Linked upcoming and scheduled activity instances for this block will also be removed.',
+        'Goal templates are preserved. This action cannot be undone.',
+      ],
+    },
   });
 
   const { result, deduplicated } = await ctx.deps.idempotency.executeOnce({
@@ -111,12 +144,34 @@ export async function runCreateDailyPlan(rawInput: unknown, ctx: ToolExecutionCo
   const effectiveCategory = resolveEffectiveCategory('create_daily_plan', input);
 
   if (effectiveCategory === 'HIGH_IMPACT') {
-    ctx.deps.confirmations.requireOrConsume({
+    const existingForDate = await ctx.deps.repository.getActivities(ctx.auth.firebaseUid, {
+      dateFrom: payload.date,
+      dateTo: payload.date,
+      limit: 200,
+    });
+    const affectedCount = existingForDate.length;
+    const newActivityCount = payload.activities.length;
+    const summary = `Replace ${affectedCount} existing scheduled item(s) on ${payload.date} with ${newActivityCount} new activities.`;
+
+    await ctx.deps.confirmations.requireOrConsume({
       firebaseUid: ctx.auth.firebaseUid,
       toolName: 'create_daily_plan',
       canonicalPayload: payload,
       confirmationId,
-      summary: `Replace existing daily schedule for ${payload.date} with ${payload.activities.length} activities`,
+      summary,
+      details: {
+        operationTitle: 'Replace Daily Plan',
+        actionType: 'create_daily_plan',
+        targetLabel: `Schedule for ${payload.date}`,
+        targetDate: payload.date,
+        affectedCount,
+        newActivityCount,
+        consequences: [
+          `All ${affectedCount} existing schedule blocks on ${payload.date} will be permanently deleted and replaced.`,
+          'Linked upcoming and unreferenced scheduled activity records for that date will also be cleaned up.',
+          'Activities on other dates and goal templates will not be modified.',
+        ],
+      },
     });
   }
 

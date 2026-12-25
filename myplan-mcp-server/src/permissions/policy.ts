@@ -135,10 +135,14 @@ export class ConfirmationRequiredError extends Error {
     public readonly expiresAt: string,
     public readonly toolName: string,
     public readonly summary: string,
+    public readonly confirmationUrl?: string,
   ) {
     super(
-      `Explicit user confirmation is required before executing "${toolName}". ` +
-        `Ask the user to review and confirm operation ${confirmationId} before retrying.`,
+      confirmationUrl
+        ? `Explicit user confirmation is required before executing "${toolName}". ` +
+          `Ask the user to open ${confirmationUrl}, sign in with their MyPlan Google account, review the details, and approve or reject before retrying.`
+        : `Explicit user confirmation is required before executing "${toolName}". ` +
+          `Ask the user to review and confirm operation ${confirmationId} before retrying.`,
     );
     this.name = 'ConfirmationRequiredError';
   }

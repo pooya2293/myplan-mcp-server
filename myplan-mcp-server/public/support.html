@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Support — MyPlan MCP</title>
+    <style>
+      :root { color-scheme: light dark; }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        padding: 32px 20px;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        background: #0f172a;
+        color: #f8fafc;
+        line-height: 1.65;
+      }
+      main {
+        max-width: 780px;
+        margin: 0 auto;
+        background: #1e293b;
+        border: 1px solid #334155;
+        border-radius: 16px;
+        padding: 36px 32px;
+        box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+      }
+      .brand {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: #38bdf8;
+        margin-bottom: 10px;
+      }
+      h1 {
+        font-size: 28px;
+        line-height: 1.2;
+        margin: 0 0 8px;
+      }
+      .meta {
+        font-size: 13px;
+        color: #94a3b8;
+        margin: 0 0 22px;
+      }
+      .notice {
+        padding: 14px 16px;
+        border-radius: 10px;
+        background: rgba(56, 189, 248, 0.12);
+        border: 1px solid rgba(56, 189, 248, 0.3);
+        color: #e0f2fe;
+        font-size: 13px;
+        margin-bottom: 26px;
+      }
+      h2 {
+        font-size: 18px;
+        margin: 28px 0 10px;
+        color: #e2e8f0;
+        border-bottom: 1px solid #334155;
+        padding-bottom: 6px;
+      }
+      p { margin: 0 0 14px; font-size: 15px; color: #cbd5e1; }
+      ul, ol { margin: 0 0 16px; padding-left: 20px; color: #cbd5e1; font-size: 15px; }
+      li + li { margin-top: 6px; }
+      a { color: #7dd3fc; text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      code {
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 5px;
+        padding: 1px 6px;
+        font-size: 13px;
+        color: #e2e8f0;
+      }
+      .contact-box {
+        background: #0f172a;
+        border: 1px solid #334155;
+        border-radius: 12px;
+        padding: 18px 20px;
+        margin: 16px 0 20px;
+        font-size: 15px;
+        color: #e2e8f0;
+      }
+      nav {
+        margin-top: 32px;
+        padding-top: 18px;
+        border-top: 1px solid #334155;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 18px;
+        font-size: 14px;
+      }
+      @media (max-width: 600px) {
+        main { padding: 24px 18px; }
+        h1 { font-size: 24px; }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="brand">MyPlan MCP</div>
+      <h1>Support &amp; Help</h1>
+      <p class="meta">
+        Operator: <strong>[LEGAL_ENTITY_NAME]</strong> &middot;
+        Service URL: <strong>[PRODUCTION_BASE_URL]</strong> &middot;
+        Updated: <strong>[EFFECTIVE_DATE]</strong>
+      </p>
+
+      <div class="notice">
+        <strong>Pre-Launch Note:</strong> Replace placeholder contact details before public launch.
+        Never email passwords, OAuth tokens, confirmation links, or sensitive credentials.
+      </div>
+
+      <h2>Contact Support</h2>
+      <div class="contact-box">
+        <strong>Support email:</strong> [SUPPORT_CONTACT_EMAIL]<br />
+        <strong>Privacy inquiries:</strong> [PRIVACY_CONTACT_EMAIL]<br />
+        <strong>Operator:</strong> [LEGAL_ENTITY_NAME], [REGISTERED_ADDRESS]<br />
+        <strong>Jurisdiction:</strong> [JURISDICTION]
+      </div>
+      <p>
+        When reporting an issue, please include the approximate UTC time, the action you tried to
+        perform, and any non-sensitive error code shown. Do not send access tokens or full
+        confirmation URLs.
+      </p>
+
+      <h2>Connecting Your MyPlan Account</h2>
+      <ol>
+        <li>Make sure you already have an active account in the MyPlan Android app linked to a Google account.</li>
+        <li>Start the connection flow from your AI assistant client.</li>
+        <li>Click <strong>Continue with Google</strong> and sign in with the Google account registered in MyPlan (it does not need to match your ChatGPT email).</li>
+        <li>Review the requested permissions (<code>myplan:read</code> and, if needed, <code>myplan:write</code>) before authorizing.</li>
+      </ol>
+
+      <h2>How Action Confirmations Work</h2>
+      <p>
+        High-impact changes—deleting a scheduled activity or replacing an existing day's schedule—always
+        require a single-use approval in your browser:
+      </p>
+      <ul>
+        <li>Open the confirmation link provided by your assistant.</li>
+        <li>Sign in with your linked MyPlan Google account to verify ownership (no details are shown before verification).</li>
+        <li>Review the target item, date, and consequences, then choose <strong>Approve and allow once</strong> or <strong>Reject and cancel</strong>.</li>
+        <li>If a link expires before you approve it (default: 5 minutes), ask your assistant to start a new request.</li>
+      </ul>
+
+      <h2>Disconnecting or Revoking Access</h2>
+      <ul>
+        <li>Disconnect MyPlan from your ChatGPT app/connector settings to stop new requests.</li>
+        <li>Revoke individual tokens via <code>POST [PRODUCTION_BASE_URL]/oauth/revoke</code> or revoke all active sessions with a valid Bearer token via <code>POST [PRODUCTION_BASE_URL]/oauth/revoke-all</code>.</li>
+      </ul>
+
+      <h2>Troubleshooting Common Issues</h2>
+      <ul>
+        <li><strong>Account not found:</strong> Confirm you signed in with the exact Google account used inside your MyPlan Android app.</li>
+        <li><strong>Wrong account on confirmation screen:</strong> Switch to the Google account associated with the MyPlan profile that initiated the request.</li>
+        <li><strong>Rate limited (429):</strong> Wait briefly before retrying authentication or token requests.</li>
+        <li><strong>Service temporarily unavailable (503):</strong> Retry after a short pause; if the issue persists, contact support.</li>
+      </ul>
+
+      <nav aria-label="Legal and support navigation">
+        <a href="/privacy">Privacy Policy</a>
+        <a href="/terms">Terms of Service</a>
+        <a href="/support">Support</a>
+      </nav>
+    </main>
+  </body>
+</html>

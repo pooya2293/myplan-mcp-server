@@ -39,7 +39,13 @@ export function resolveVerifiedFirebaseTarget(config: ServerConfig): ResolvedFir
     );
   }
 
-  const databaseId = config.firestoreDatabaseId?.trim() || MYPLAN_SCHEMA_MAPPING.firestoreDatabaseId;
+  const rawDatabaseId = config.firestoreDatabaseId?.trim();
+  if (!rawDatabaseId && config.nodeEnv === 'production') {
+    throw new Error(
+      `FIRESTORE_DATABASE_ID must be explicitly configured in production and equal "${VERIFIED_FIRESTORE_DATABASE_ID}".`,
+    );
+  }
+  const databaseId = rawDatabaseId || MYPLAN_SCHEMA_MAPPING.firestoreDatabaseId;
   if (!databaseId || databaseId === '(default)') {
     throw new Error(
       `FIRESTORE_DATABASE_ID must target the named MyPlan database "${VERIFIED_FIRESTORE_DATABASE_ID}", never "(default)".`,
@@ -53,7 +59,16 @@ export function resolveVerifiedFirebaseTarget(config: ServerConfig): ResolvedFir
   }
 
   if (config.firebaseServiceAccountJson) {
-    const parsed = JSON.parse(config.firebaseServiceAccountJson) as { project_id?: unknown };
+    let parsed: { project_id?: unknown };
+    try {
+      const candidate: unknown = JSON.parse(config.firebaseServiceAccountJson);
+      if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+        throw new Error('not an object');
+      }
+      parsed = candidate as { project_id?: unknown };
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain valid JSON object credentials.');
+    }
     if (
       typeof parsed.project_id === 'string' &&
       parsed.project_id !== MYPLAN_SCHEMA_MAPPING.firebaseProjectId
@@ -78,14 +93,25 @@ export function initializeFirebaseAdmin(config: ServerConfig): FirebaseServices 
   const { projectId, databaseId } = resolveVerifiedFirebaseTarget(config);
 
   const existing = getApps().find((candidate) => candidate.name === 'myplan-mcp');
+  let credential;
+  if (!existing) {
+    if (config.firebaseServiceAccountJson) {
+      try {
+        credential = cert(JSON.parse(config.firebaseServiceAccountJson) as Record<string, string>);
+      } catch {
+        throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON could not be parsed as Firebase credentials.');
+      }
+    } else {
+      credential = applicationDefault();
+    }
+  }
+
   const app =
     existing ??
     initializeApp(
       {
         projectId,
-        credential: config.firebaseServiceAccountJson
-          ? cert(JSON.parse(config.firebaseServiceAccountJson) as Record<string, string>)
-          : applicationDefault(),
+        credential,
       },
       'myplan-mcp',
     );

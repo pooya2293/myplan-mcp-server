@@ -34,6 +34,7 @@ export function computePkceS256Challenge(verifier: string): string {
 export interface OAuthStore {
   registerClient(client: RegisteredClient): Promise<void>;
   getClient(clientId: string): Promise<RegisteredClient | undefined>;
+  countClients(): Promise<number>;
 
   savePendingLogin(session: PendingLoginSession): Promise<void>;
   peekPendingLogin(googleState: string, cookieNonce: string): Promise<PendingLoginSession | null>;
@@ -87,6 +88,10 @@ export class OAuthTokenStore implements OAuthStore {
   async getClient(clientId: string): Promise<RegisteredClient | undefined> {
     const record = this.clients.get(clientId);
     return record ? { ...record, redirectUris: [...record.redirectUris] } : undefined;
+  }
+
+  async countClients(): Promise<number> {
+    return this.clients.size;
   }
 
   async savePendingLogin(session: PendingLoginSession): Promise<void> {
