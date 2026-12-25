@@ -6,6 +6,8 @@ import {
   SERVER_TIMESTAMP_SENTINEL,
   buildScheduleBlockCreatePayload,
   buildScheduleBlockUpdatePayload,
+  buildUpcomingActivityCreatePayload,
+  buildUpcomingActivityUpdatePayload,
   decodeGoalItem,
   decodeScheduleBlock,
   decodeUserProfile,
@@ -237,6 +239,7 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     ops: Array<
       | { kind: 'delete'; ref: FirestoreDocRefLike }
       | { kind: 'set'; ref: FirestoreDocRefLike; data: Record<string, unknown> }
+      | { kind: 'update'; ref: FirestoreDocRefLike; data: Record<string, unknown> }
     >,
   ): Promise<void> {
     const chunkSize = this.schema.batchChunkSize;
@@ -246,8 +249,10 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
       for (const op of chunk) {
         if (op.kind === 'delete') {
           batch.delete(op.ref);
-        } else {
+        } else if (op.kind === 'set') {
           batch.set(op.ref, op.data);
+        } else {
+          batch.update(op.ref, op.data);
         }
       }
       await batch.commit();
@@ -358,6 +363,19 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     return this.synthesizeDailyPlan(uid, date, activities);
   }
 
+  /**
+   * Creates `scheduleBlocks` segment(s) (split across noon when needed) and one
+   * linked `upcomingActivities/act-${baseId}` document atomically in a single batch.
+   *
+   * Limitation (intentional schema safeguard):
+   * Does NOT create `scheduledActivities` or `goalActivities`. Android's
+   * `scheduledActivities` requires a non-null `activityId` referencing a canonical
+   * `goalActivities/{gactId}` template, which MCP tools do not expose or collect.
+   * Fabricating those records would either create dangling references or pollute
+   * the user's goal template library. `deleteActivity` and `createDailyPlan`
+   * (`replaceExisting: true`) continue to cascade deletes for any existing
+   * Android-created `scheduledActivities` while preserving `goalActivities`.
+   */
   async createActivity(uid: string, input: CreateActivityInput): Promise<ActivityRecord> {
     const db = this.requireReady('createActivity', uid);
     const baseId = generateScheduleBlockBaseId(input.date);
@@ -367,24 +385,32 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
       input.startMinutes + input.durationMinutes,
     );
     const scheduleCol = this.subCollection(db, uid, 'scheduleBlocks');
+    const upcomingCol = this.subCollection(db, uid, 'upcomingActivities');
 
     const prepared = segments.map((seg, idx) => {
       const payload = buildScheduleBlockCreatePayload(uid, input, idx, seg);
       return { docId: seg.id, payload, translated: this.translatePayload(payload, 'create') };
     });
 
-    if (prepared.length === 1) {
-      const single = prepared[0]!;
-      await scheduleCol.doc(single.docId).set(single.translated);
-    } else {
-      await this.commitBatchOps(
-        db,
-        prepared.map((item) => ({ kind: 'set' as const, ref: scheduleCol.doc(item.docId), data: item.translated })),
-      );
-    }
+    const first = prepared[0]!;
+    const upcomingDocId = sanitizeFirestoreDocId(`act-${baseId}`);
+    const upcomingPayload = buildUpcomingActivityCreatePayload(uid, input, first.docId, 0);
+    const upcomingTranslated = this.translatePayload(upcomingPayload, 'create');
+
+    await this.commitBatchOps(db, [
+      ...prepared.map((item) => ({
+        kind: 'set' as const,
+        ref: scheduleCol.doc(item.docId),
+        data: item.translated,
+      })),
+      {
+        kind: 'set' as const,
+        ref: upcomingCol.doc(upcomingDocId),
+        data: upcomingTranslated,
+      },
+    ]);
 
     const nowIso = new Date().toISOString();
-    const first = prepared[0]!;
     const record = decodeScheduleBlock(uid, first.docId, this.resolveLocalMaterializedPayload(first.payload, nowIso));
     // When split across noon, report the caller's full duration on the returned DTO.
     return segments.length > 1 ? { ...record, durationMinutes: input.durationMinutes } : record;
@@ -393,7 +419,9 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
   async updateActivity(uid: string, input: UpdateActivityInput): Promise<ActivityRecord> {
     const db = this.requireReady('updateActivity', uid);
     const docId = sanitizeFirestoreDocId(input.activityId);
-    const docRef = this.subCollection(db, uid, 'scheduleBlocks').doc(docId);
+    const scheduleCol = this.subCollection(db, uid, 'scheduleBlocks');
+    const upcomingCol = this.subCollection(db, uid, 'upcomingActivities');
+    const docRef = scheduleCol.doc(docId);
 
     const snap = await docRef.get();
     if (!snap.exists) {
@@ -404,7 +432,60 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
 
     const updatePayload = buildScheduleBlockUpdatePayload(input, existing);
     const translated = this.translatePayload(updatePayload, 'update');
-    await docRef.update(translated);
+
+    const baseId = extractBaseBlockId(docId);
+    const existingDateKey = typeof existing['dateKey'] === 'string' ? existing['dateKey'] : '';
+    const [allBlocksSnap, allUpcomingSnap] = await Promise.all([
+      scheduleCol.get(),
+      upcomingCol.get(),
+    ]);
+
+    let hasSiblingSegment = false;
+    for (const doc of allBlocksSnap.docs) {
+      const data = doc.data();
+      if (!data) continue;
+      this.assertOwnerField(uid, 'scheduleBlocks', doc.id, data);
+      if (
+        doc.id !== docId &&
+        (!existingDateKey || data['dateKey'] === existingDateKey) &&
+        extractBaseBlockId(doc.id) === baseId
+      ) {
+        hasSiblingSegment = true;
+      }
+    }
+
+    const linkedUpcomingRefs: FirestoreDocRefLike[] = [];
+    for (const doc of allUpcomingSnap.docs) {
+      const data = doc.data();
+      if (!data) continue;
+      this.assertOwnerField(uid, 'upcomingActivities', doc.id, data);
+      const linkedId = typeof data['linkedBlockId'] === 'string' ? data['linkedBlockId'] : null;
+      const linkedBase = linkedId ? extractBaseBlockId(linkedId) : null;
+      if (
+        (!existingDateKey || data['dateKey'] === existingDateKey) &&
+        linkedId !== null &&
+        (linkedId === docId || linkedBase === baseId)
+      ) {
+        linkedUpcomingRefs.push(upcomingCol.doc(doc.id));
+      }
+    }
+
+    if (linkedUpcomingRefs.length === 0) {
+      await docRef.update(translated);
+    } else {
+      const upcomingPayload = buildUpcomingActivityUpdatePayload(input, existing, {
+        updateDurationLabel: !hasSiblingSegment,
+      });
+      const upcomingTranslated = this.translatePayload(upcomingPayload, 'update');
+      await this.commitBatchOps(db, [
+        { kind: 'update' as const, ref: docRef, data: translated },
+        ...linkedUpcomingRefs.map((ref) => ({
+          kind: 'update' as const,
+          ref,
+          data: upcomingTranslated,
+        })),
+      ]);
+    }
 
     const nowIso = new Date().toISOString();
     const merged: Record<string, unknown> = { ...existing };
@@ -524,15 +605,22 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
   ): Promise<{ plan: DailyPlanRecord; activities: ActivityRecord[]; replacedCount: number }> {
     const db = this.requireReady('createDailyPlan', uid);
     const scheduleCol = this.subCollection(db, uid, 'scheduleBlocks');
+    const upcomingCol = this.subCollection(db, uid, 'upcomingActivities');
 
-    // Build and validate all new payloads (including AM/PM noon splits) before touching Firestore.
+    // Build and validate all new payloads (scheduleBlocks + linked upcomingActivities,
+    // including AM/PM noon splits) before touching Firestore.
     const preparedCreates: Array<{
       docId: string;
       payload: FirestoreDocPayload;
       translated: Record<string, unknown>;
     }> = [];
+    const preparedUpcomingCreates: Array<{
+      docId: string;
+      translated: Record<string, unknown>;
+    }> = [];
     let sortCursor = 0;
-    for (const activity of input.activities) {
+    for (let activityIdx = 0; activityIdx < input.activities.length; activityIdx++) {
+      const activity = input.activities[activityIdx]!;
       const normalizedInput: CreateActivityInput = { ...activity, date: input.date };
       const baseId = generateScheduleBlockBaseId(input.date);
       const segments = splitBlockRangeAcrossNoon(
@@ -548,6 +636,17 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
           translated: this.translatePayload(payload, 'create'),
         });
       }
+      const firstSeg = segments[0]!;
+      const upcomingPayload = buildUpcomingActivityCreatePayload(
+        uid,
+        normalizedInput,
+        firstSeg.id,
+        activityIdx,
+      );
+      preparedUpcomingCreates.push({
+        docId: sanitizeFirestoreDocId(`act-${baseId}`),
+        translated: this.translatePayload(upcomingPayload, 'create'),
+      });
     }
 
     const deletedBlockRefs: FirestoreDocRefLike[] = [];
@@ -559,7 +658,6 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
     const scheduledRefsToDelete: FirestoreDocRefLike[] = [];
 
     if (input.replaceExisting) {
-      const upcomingCol = this.subCollection(db, uid, 'upcomingActivities');
       const scheduledCol = this.subCollection(db, uid, 'scheduledActivities');
 
       const [existingBlocksSnap, existingUpcomingSnap] = await Promise.all([
@@ -624,6 +722,11 @@ export class FirestoreMyPlanRepository implements MyPlanRepository {
       ...preparedCreates.map(({ docId, translated }) => ({
         kind: 'set' as const,
         ref: scheduleCol.doc(docId),
+        data: translated,
+      })),
+      ...preparedUpcomingCreates.map(({ docId, translated }) => ({
+        kind: 'set' as const,
+        ref: upcomingCol.doc(docId),
         data: translated,
       })),
     ];

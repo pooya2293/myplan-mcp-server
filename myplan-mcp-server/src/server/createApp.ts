@@ -27,6 +27,8 @@ import {
 import {
   ConfirmationOwnershipError,
   ConfirmationStateError,
+  isValidConfirmationTokenFormat,
+  isValidConfirmationTokenHash,
 } from '../permissions/confirmationStore.js';
 import { TOOL_PERMISSION_RULES } from '../permissions/policy.js';
 import type { ToolRuntimeDeps } from '../tools/types.js';
@@ -49,9 +51,26 @@ export interface AppDependencies {
   readiness?: () => Promise<ReadinessSnapshot> | ReadinessSnapshot;
 }
 
-const ApproveConfirmationSchema = z.object({
-  confirmationId: z.string().min(1).max(128),
-});
+const ConfirmationDecisionBodySchema = z
+  .object({
+    confirmationId: z.string().min(1).max(128).optional(),
+    tokenHash: z.string().min(1).max(128).optional(),
+  })
+  .strict()
+  .refine(
+    (v) => Boolean(v.confirmationId) !== Boolean(v.tokenHash),
+    'Provide either confirmationId or tokenHash (not both).',
+  );
+
+function confirmationErrorStatus(err: unknown): number {
+  if (err instanceof ConfirmationOwnershipError) return 403;
+  if (err instanceof ConfirmationStateError) {
+    if (err.status === 'not_found') return 404;
+    if (err.status === 'expired') return 410;
+    return 409;
+  }
+  return 403;
+}
 
 const DecisionFormSchema = z.object({
   csrf: z.string().min(16).max(128),
@@ -682,46 +701,71 @@ export function createApp({
 
   // Bearer-authenticated confirmation endpoints (preserved for Android / API clients).
   // Only the owning authenticated Firebase UID can view, approve, or reject its own challenges.
+  // GET /confirmations/pending returns SHA-256 `tokenHash` (and legacy alias `confirmationId`).
+  // POST /confirmations/{approve,reject} accept either:
+  //   - `{ tokenHash }`: explicit 64-char lowercase hex SHA-256 hash (never accepts raw `cfm_` tokens), or
+  //   - `{ confirmationId }`: raw `cfm_...` token OR the `tokenHash` returned by GET /confirmations/pending.
   const authGate = requireBearerAuth(oauth, config);
+
+  const handleConfirmationDecision =
+    (decision: 'approve' | 'reject') => async (req: Request, res: Response) => {
+      try {
+        const { confirmationId, tokenHash } = ConfirmationDecisionBodySchema.parse(req.body);
+        const uid = req.authUser!.firebaseUid;
+
+        let result;
+        if (tokenHash !== undefined) {
+          if (!isValidConfirmationTokenHash(tokenHash)) {
+            throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
+          }
+          result =
+            decision === 'approve'
+              ? await tools.confirmations.approveByHash(tokenHash, uid)
+              : await tools.confirmations.rejectByHash(tokenHash, uid);
+        } else if (confirmationId && isValidConfirmationTokenFormat(confirmationId)) {
+          result =
+            decision === 'approve'
+              ? await tools.confirmations.approve(confirmationId, uid)
+              : await tools.confirmations.reject(confirmationId, uid);
+        } else if (confirmationId && isValidConfirmationTokenHash(confirmationId)) {
+          result =
+            decision === 'approve'
+              ? await tools.confirmations.approveByHash(confirmationId, uid)
+              : await tools.confirmations.rejectByHash(confirmationId, uid);
+        } else {
+          throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
+        }
+
+        res.json(result);
+      } catch (err) {
+        if (err instanceof z.ZodError) {
+          res.status(400).json({ error: 'invalid_request', details: err.flatten() });
+          return;
+        }
+        const status = confirmationErrorStatus(err);
+        res.status(status).json({
+          error:
+            err instanceof ConfirmationStateError && err.status === 'not_found'
+              ? 'confirmation_not_found'
+              : err instanceof ConfirmationStateError && err.status === 'expired'
+                ? 'confirmation_expired'
+                : err instanceof ConfirmationStateError
+                  ? 'confirmation_conflict'
+                  : 'confirmation_denied',
+          error_description:
+            err instanceof Error ? err.message : `Unable to ${decision} confirmation.`,
+        });
+      }
+    };
 
   app.get('/confirmations/pending', authGate, async (req: Request, res: Response) => {
     const pending = await tools.confirmations.getPendingForUser(req.authUser!.firebaseUid);
     res.json({ confirmations: pending });
   });
 
-  app.post('/confirmations/approve', authGate, async (req: Request, res: Response) => {
-    try {
-      const { confirmationId } = ApproveConfirmationSchema.parse(req.body);
-      const result = await tools.confirmations.approve(confirmationId, req.authUser!.firebaseUid);
-      res.json(result);
-    } catch (err) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: 'invalid_request', details: err.flatten() });
-        return;
-      }
-      res.status(err instanceof ConfirmationStateError && err.status === 'expired' ? 410 : 403).json({
-        error: 'confirmation_denied',
-        error_description: err instanceof Error ? err.message : 'Unable to approve confirmation.',
-      });
-    }
-  });
+  app.post('/confirmations/approve', authGate, handleConfirmationDecision('approve'));
 
-  app.post('/confirmations/reject', authGate, async (req: Request, res: Response) => {
-    try {
-      const { confirmationId } = ApproveConfirmationSchema.parse(req.body);
-      const result = await tools.confirmations.reject(confirmationId, req.authUser!.firebaseUid);
-      res.json(result);
-    } catch (err) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: 'invalid_request', details: err.flatten() });
-        return;
-      }
-      res.status(err instanceof ConfirmationStateError && err.status === 'expired' ? 410 : 403).json({
-        error: 'confirmation_denied',
-        error_description: err instanceof Error ? err.message : 'Unable to reject confirmation.',
-      });
-    }
-  });
+  app.post('/confirmations/reject', authGate, handleConfirmationDecision('reject'));
 
   // Stateless Streamable HTTP MCP endpoint.
   // Every request independently validates the OAuth 2.1 Bearer token and constructs

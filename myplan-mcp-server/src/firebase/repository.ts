@@ -172,3 +172,11 @@ export class OwnershipViolationError extends Error {
     this.name = 'OwnershipViolationError';
   }
 }
+
+export class UnsupportedSchemaFieldError extends Error {
+  public readonly code = 'UNSUPPORTED_SCHEMA_FIELD';
+  constructor(public readonly field: string, message: string) {
+    super(message);
+    this.name = 'UnsupportedSchemaFieldError';
+  }
+}

@@ -748,4 +748,134 @@ describe('Streamable HTTP MCP Server End-to-End', () => {
       await new Promise<void>((resolve) => rlServer.close(() => resolve()));
     }
   });
+
+  it('rejects unsupported non-empty notes and non-default priority in create_activity, update_activity, and create_daily_plan', async () => {
+    // Use a fresh access token (since earlier test revoked Alice's initial refresh token).
+    const testConfig = loadConfig({
+      NODE_ENV: 'test',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://mcp.example.test',
+      GOOGLE_OAUTH_CLIENT_ID: 'google-client-id.apps.googleusercontent.com',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+    });
+    const repo = new FakeMyPlanRepository();
+    const oauth = new OAuthService(testConfig, new OAuthTokenStore(), null);
+    const app = createApp({
+      config: testConfig,
+      oauth,
+      tools: {
+        repository: repo,
+        confirmations: new ConfirmationStore(300, testConfig.publicBaseUrl),
+        idempotency: new IdempotencyStore(300),
+        timezones: new UserTimezoneStore(),
+      },
+    });
+    const srv = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const addr = srv.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const localBase = `http://127.0.0.1:${addr.port}`;
+      const client = await oauth.registerDynamicClient({
+        client_name: 'Validation Test',
+        redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/val'],
+      });
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const code = await oauth.issueAuthorizationCode({
+        clientId: client.client_id,
+        redirectUri: client.redirect_uris[0]!,
+        codeChallenge: computePkceS256Challenge(verifier),
+        scopes: ['myplan:read', 'myplan:write'],
+        firebaseUid: 'uid-val',
+        email: 'val@example.com',
+        displayName: 'Val',
+      });
+      const pair = await oauth.exchangeAuthorizationCode({
+        code,
+        client_id: client.client_id,
+        redirect_uri: client.redirect_uris[0]!,
+        code_verifier: verifier,
+      });
+
+      const callTool = async (name: string, args: Record<string, unknown>) => {
+        const resp = await fetch(`${localBase}/mcp`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            Authorization: `Bearer ${pair.access_token}`,
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: crypto.randomUUID(),
+            method: 'tools/call',
+            params: { name, arguments: args },
+          }),
+        });
+        const text = await resp.text();
+        const dataLine = text.split('\n').find((line) => line.startsWith('data: '));
+        const json = dataLine ? (JSON.parse(dataLine.slice(6)) as Record<string, unknown>) : (JSON.parse(text) as Record<string, unknown>);
+        return json['result'] as { isError?: boolean; content?: Array<{ text: string }> };
+      };
+
+      const badCreateNotes = await callTool('create_activity', {
+        title: 'Task with note',
+        notes: 'Keep this note',
+        date: '2026-12-23',
+        startMinutes: 600,
+        durationMinutes: 30,
+        idempotencyKey: 'val-create-notes-1',
+      });
+      assert.equal(badCreateNotes.isError, true);
+      assert.match(badCreateNotes.content?.[0]?.text ?? '', /notes.*not supported/i);
+
+      const badCreatePriority = await callTool('create_activity', {
+        title: 'Urgent task',
+        priority: 'high',
+        date: '2026-12-23',
+        startMinutes: 600,
+        durationMinutes: 30,
+        idempotencyKey: 'val-create-prio-1',
+      });
+      assert.equal(badCreatePriority.isError, true);
+      assert.match(badCreatePriority.content?.[0]?.text ?? '', /priority.*not supported/i);
+
+      const badUpdateNotes = await callTool('update_activity', {
+        activityId: 'act-1',
+        notes: 'Updated note',
+        idempotencyKey: 'val-update-notes-1',
+      });
+      assert.equal(badUpdateNotes.isError, true);
+      assert.match(badUpdateNotes.content?.[0]?.text ?? '', /notes.*not supported/i);
+
+      const badUpdatePriority = await callTool('update_activity', {
+        activityId: 'act-1',
+        priority: 'low',
+        idempotencyKey: 'val-update-prio-1',
+      });
+      assert.equal(badUpdatePriority.isError, true);
+      assert.match(badUpdatePriority.content?.[0]?.text ?? '', /priority.*not supported/i);
+
+      const badPlan = await callTool('create_daily_plan', {
+        date: '2026-12-24',
+        replaceExisting: false,
+        activities: [
+          {
+            title: 'Plan item',
+            notes: 'Unsupported plan note',
+            date: '2026-12-24',
+            startMinutes: 600,
+            durationMinutes: 30,
+          },
+        ],
+        idempotencyKey: 'val-plan-notes-1',
+      });
+      assert.equal(badPlan.isError, true);
+      assert.match(badPlan.content?.[0]?.text ?? '', /notes.*not supported/i);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
 });

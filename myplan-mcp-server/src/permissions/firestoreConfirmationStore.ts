@@ -11,6 +11,7 @@ import {
   generateConfirmationToken,
   generateReviewSessionToken,
   isValidConfirmationTokenFormat,
+  isValidConfirmationTokenHash,
   type ConfirmationDecisionResult,
   type ConfirmationRecord,
   type ConfirmationReviewSession,
@@ -128,7 +129,7 @@ export class FirestoreConfirmationStore implements ConfirmationStoreLike {
     firebaseUid: string,
     decision: 'approved' | 'rejected',
   ): Promise<ConfirmationDecisionResult> {
-    if (!/^[a-f0-9]{64}$/.test(tokenHash)) {
+    if (!isValidConfirmationTokenHash(tokenHash)) {
       throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
     }
 
@@ -229,7 +230,7 @@ export class FirestoreConfirmationStore implements ConfirmationStoreLike {
     tokenHash: string,
     firebaseUid: string,
   ): Promise<PublicConfirmationSummary> {
-    if (!/^[a-f0-9]{64}$/.test(tokenHash)) {
+    if (!isValidConfirmationTokenHash(tokenHash)) {
       throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
     }
     const snap = await this.col(CONFIRMATION_COLLECTIONS.confirmations).doc(tokenHash).get();
@@ -337,6 +338,7 @@ export class FirestoreConfirmationStore implements ConfirmationStoreLike {
       if (status === 'pending' || status === 'approved') {
         results.push({
           confirmationId: record.tokenHash,
+          tokenHash: record.tokenHash,
           toolName: record.toolName,
           summary: record.summary,
           details: { ...record.details, consequences: [...record.details.consequences] },

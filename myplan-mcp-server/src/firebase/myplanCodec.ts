@@ -1,11 +1,12 @@
 import { DEFAULT_USER_TIMEZONE } from '../preferences/timezoneStore.js';
-import type {
-  ActivityRecord,
-  ActivityStatus,
-  CreateActivityInput,
-  GoalRecord,
-  UpdateActivityInput,
-  UserProfileRecord,
+import {
+  UnsupportedSchemaFieldError,
+  type ActivityRecord,
+  type ActivityStatus,
+  type CreateActivityInput,
+  type GoalRecord,
+  type UpdateActivityInput,
+  type UserProfileRecord,
 } from './repository.js';
 import { MYPLAN_SCHEMA_MAPPING } from './schema.mapping.js';
 
@@ -220,8 +221,41 @@ export function buildUserCollectionPath(
 }
 
 /**
+ * Enforces that unsupported MCP fields (`notes`, non-default `priority`) are
+ * never silently discarded on writes to Android's `scheduleBlocks` schema.
+ */
+export function assertSupportedScheduleBlockFields(input: {
+  notes?: string | null;
+  priority?: 'low' | 'medium' | 'high';
+}): void {
+  if (typeof input.notes === 'string' && input.notes.trim().length > 0) {
+    throw new UnsupportedSchemaFieldError(
+      'notes',
+      '"notes" is not supported by the MyPlan Android scheduleBlocks Firestore schema and cannot be persisted. Omit "notes" or pass null.',
+    );
+  }
+  if (input.priority !== undefined && input.priority !== 'medium') {
+    throw new UnsupportedSchemaFieldError(
+      'priority',
+      `"priority" value "${input.priority}" is not supported by the MyPlan Android scheduleBlocks Firestore schema and cannot be persisted. Omit "priority" or use default "medium".`,
+    );
+  }
+}
+
+/** Formats duration in minutes to a compact 1..40 char label matching `firestore.rules`. */
+export function formatDurationLabel(durationMinutes: number): string {
+  const safe = Math.max(1, Math.trunc(durationMinutes));
+  const hours = Math.floor(safe / 60);
+  const mins = safe % 60;
+  if (hours === 0) return `${mins}m`;
+  if (mins === 0) return `${hours}h`;
+  return `${hours}h ${mins}m`;
+}
+
+/**
  * Builds a create payload strictly matching `firestore.rules` for
  * `users/{uid}/scheduleBlocks/{blockId}`:
+ * - Rejects unsupported non-empty `notes` and non-default `priority`.
  * - Includes required `userId`, `createdAt`, `updatedAt`.
  * - Omits nullable optional fields (rules reject explicit `null` values!).
  * - Uses verified 24-hour `HH:mm` and ISO `YYYY-MM-DD` formats.
@@ -232,6 +266,7 @@ export function buildScheduleBlockCreatePayload(
   sortOrder = 0,
   overrideSegment?: Pick<SplitScheduleSegment, 'periodName' | 'startTime' | 'endTime'>,
 ): FirestoreDocPayload {
+  assertSupportedScheduleBlockFields(input);
   const startMinutes = Math.max(0, Math.min(1439, input.startMinutes));
   const endMinutes = Math.min(1440, startMinutes + input.durationMinutes);
   const executionStatus = mapActivityStatusToExecutionStatus(input.status);
@@ -273,6 +308,7 @@ export function buildScheduleBlockUpdatePayload(
   input: UpdateActivityInput,
   existing: Record<string, unknown>,
 ): FirestoreDocPayload {
+  assertSupportedScheduleBlockFields(input);
   const payload: FirestoreDocPayload = {
     updatedAt: SERVER_TIMESTAMP_SENTINEL,
   };
@@ -310,6 +346,101 @@ export function buildScheduleBlockUpdatePayload(
     const executionStatus = mapActivityStatusToExecutionStatus(input.status);
     payload['executionStatus'] = executionStatus;
     payload['completed'] = executionStatus === 'COMPLETED';
+  }
+
+  if (input.goalId !== undefined) {
+    const cleaned = sanitizeOptionalFirestoreDocId(input.goalId);
+    payload['goalId'] = cleaned ?? DELETE_FIELD_SENTINEL;
+  }
+
+  return payload;
+}
+
+/**
+ * Builds a create payload strictly matching `firestore.rules` for
+ * `users/{uid}/upcomingActivities/{activityId}`:
+ * - Omits nullable optional fields (`activityId`, `scheduledActivityId`, null `goalId`).
+ * - Links back to the primary created scheduleBlock via `linkedBlockId`.
+ */
+export function buildUpcomingActivityCreatePayload(
+  uid: string,
+  input: CreateActivityInput,
+  linkedBlockId: string,
+  sortOrder = 0,
+): FirestoreDocPayload {
+  assertSupportedScheduleBlockFields(input);
+  const executionStatus = mapActivityStatusToExecutionStatus(input.status);
+  const isCompleted = executionStatus === 'COMPLETED';
+  const payload: FirestoreDocPayload = {
+    userId: uid,
+    dateKey: input.date.trim().slice(0, 20),
+    title: (input.title.trim() || 'Activity').slice(0, 160),
+    durationLabel: formatDurationLabel(input.durationMinutes),
+    progressFraction: isCompleted ? 1 : 0,
+    fillHex: normalizeFillHex(DEFAULT_FILL_HEX),
+    iconKey: (input.category?.trim() || DEFAULT_ICON_KEY).slice(0, 120),
+    completed: isCompleted,
+    linkedBlockId: sanitizeFirestoreDocId(linkedBlockId),
+    sortOrder: Math.max(0, Math.min(10000, Math.trunc(sortOrder))),
+    createdAt: SERVER_TIMESTAMP_SENTINEL,
+    updatedAt: SERVER_TIMESTAMP_SENTINEL,
+  };
+
+  const goalId = sanitizeOptionalFirestoreDocId(input.goalId);
+  if (goalId) payload['goalId'] = goalId;
+
+  return payload;
+}
+
+/**
+ * Builds an update payload strictly matching `firestore.rules` for
+ * `users/{uid}/upcomingActivities/{activityId}`:
+ * - NEVER touches immutable `userId` or `createdAt`.
+ * - Uses DELETE_FIELD_SENTINEL when clearing optional `goalId`.
+ */
+export function buildUpcomingActivityUpdatePayload(
+  input: UpdateActivityInput,
+  existingBlock: Record<string, unknown>,
+  options?: { updateDurationLabel?: boolean },
+): FirestoreDocPayload {
+  assertSupportedScheduleBlockFields(input);
+  const payload: FirestoreDocPayload = {
+    updatedAt: SERVER_TIMESTAMP_SENTINEL,
+  };
+
+  if (input.date !== undefined) {
+    payload['dateKey'] = input.date.trim().slice(0, 20);
+  }
+  if (input.title !== undefined) {
+    payload['title'] = (input.title.trim() || 'Activity').slice(0, 160);
+  }
+  if (input.category !== undefined) {
+    payload['iconKey'] = (input.category?.trim() || DEFAULT_ICON_KEY).slice(0, 120);
+  }
+
+  if (
+    options?.updateDurationLabel !== false &&
+    (input.startMinutes !== undefined || input.durationMinutes !== undefined)
+  ) {
+    const baseStart =
+      typeof existingBlock['startTime'] === 'string'
+        ? parseTimeToMinutes(existingBlock['startTime'], 480)
+        : 480;
+    const baseEnd =
+      typeof existingBlock['endTime'] === 'string'
+        ? parseTimeToMinutes(existingBlock['endTime'], baseStart + 60)
+        : baseStart + 60;
+    const baseDuration = Math.max(5, baseEnd - baseStart);
+    const startMinutes = input.startMinutes ?? baseStart;
+    const durationMinutes = input.durationMinutes ?? baseDuration;
+    const endMinutes = Math.min(1440, startMinutes + durationMinutes);
+    payload['durationLabel'] = formatDurationLabel(Math.max(1, endMinutes - startMinutes));
+  }
+
+  if (input.status !== undefined) {
+    const isCompleted = mapActivityStatusToExecutionStatus(input.status) === 'COMPLETED';
+    payload['completed'] = isCompleted;
+    payload['progressFraction'] = isCompleted ? 1 : 0;
   }
 
   if (input.goalId !== undefined) {

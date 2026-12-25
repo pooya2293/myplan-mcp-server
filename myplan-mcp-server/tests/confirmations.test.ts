@@ -13,11 +13,12 @@ import {
 } from '../src/auth/firestoreTokenStore.js';
 import type { IdentityVerifier, VerifiedIdentity } from '../src/auth/googleVerifier.js';
 import { OAuthService } from '../src/auth/oauthService.js';
-import { sha256Hex } from '../src/auth/tokenStore.js';
+import { computePkceS256Challenge, sha256Hex } from '../src/auth/tokenStore.js';
 import { loadConfig } from '../src/config/env.js';
 import {
   ConfirmationOwnershipError,
   ConfirmationStateError,
+  ConfirmationStore,
 } from '../src/permissions/confirmationStore.js';
 import {
   CONFIRMATION_COLLECTIONS,
@@ -786,5 +787,235 @@ describe('Persistent Firestore Confirmation Store & Google-Verified Approval Flo
     const remaining = await repo.getActivities('uid-alice');
     assert.equal(remaining.length, 1);
     assert.equal(remaining[0]?.id, 'act-keep-1');
+  });
+
+  it('keeps raw-token and SHA-256 tokenHash contracts consistent across getPendingForUser, store methods, and Bearer HTTP endpoints', async () => {
+    const db = new SharedTransactionalFirestore();
+    const config = makeConfig(300);
+    const confirmations = new FirestoreConfirmationStore(db, 300, config.publicBaseUrl);
+    const oauth = new OAuthService(config, new FirestoreOAuthStore(db), new StubGoogleVerifier());
+    const app = createApp({
+      config,
+      oauth,
+      tools: {
+        repository: new FakeMyPlanRepository(),
+        confirmations,
+        idempotency: new IdempotencyStore(300),
+        timezones: new UserTimezoneStore(),
+      },
+    });
+    let srv!: Server;
+    const url = await new Promise<string>((resolve) => {
+      srv = app.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        resolve(addr && typeof addr !== 'string' ? `http://127.0.0.1:${addr.port}` : '');
+      });
+    });
+    serversToClose.push(srv);
+
+    const client = await oauth.registerDynamicClient({
+      client_name: 'Confirm API Test',
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/confirm'],
+    });
+    const mintBearer = async (firebaseUid: string, email: string) => {
+      const verifier = crypto.randomBytes(32).toString('base64url');
+      const code = await oauth.issueAuthorizationCode({
+        clientId: client.client_id,
+        redirectUri: client.redirect_uris[0]!,
+        codeChallenge: computePkceS256Challenge(verifier),
+        scopes: ['myplan:read', 'myplan:write'],
+        firebaseUid,
+        email,
+        displayName: firebaseUid,
+      });
+      const pair = await oauth.exchangeAuthorizationCode({
+        code,
+        client_id: client.client_id,
+        redirect_uri: client.redirect_uris[0]!,
+        code_verifier: verifier,
+      });
+      return pair.access_token;
+    };
+
+    const aliceToken = await mintBearer('uid-alice', 'alice@example.com');
+    const bobToken = await mintBearer('uid-bob', 'bob@example.com');
+
+    const issueChallenge = async (store: FirestoreConfirmationStore | ConfirmationStore, label: string) => {
+      let raw = '';
+      await assert.rejects(
+        () =>
+          store.requireOrConsume({
+            firebaseUid: 'uid-alice',
+            toolName: 'delete_activity',
+            canonicalPayload: { activityId: label },
+            summary: `Delete ${label}`,
+          }),
+        (err: unknown) => {
+          if (err instanceof ConfirmationRequiredError) {
+            raw = err.confirmationId;
+            return true;
+          }
+          return false;
+        },
+      );
+      return raw;
+    };
+
+    // 1. Create two pending confirmations for Alice
+    const rawApprove = await issueChallenge(confirmations, 'act-approve');
+    const rawReject = await issueChallenge(confirmations, 'act-reject');
+
+    // GET /confirmations/pending returns tokenHash + legacy confirmationId alias (never raw cfm_ token)
+    const pendingResp = await fetch(`${url}/confirmations/pending`, {
+      headers: { Authorization: `Bearer ${aliceToken}` },
+    });
+    assert.equal(pendingResp.status, 200);
+    const pendingBody = (await pendingResp.json()) as {
+      confirmations: Array<{ confirmationId: string; tokenHash: string; summary: string }>;
+    };
+    assert.equal(pendingBody.confirmations.length, 2);
+
+    const approveItem = pendingBody.confirmations.find((c) => c.summary === 'Delete act-approve')!;
+    const rejectItem = pendingBody.confirmations.find((c) => c.summary === 'Delete act-reject')!;
+    assert.equal(approveItem.tokenHash, sha256Hex(rawApprove));
+    assert.equal(approveItem.confirmationId, approveItem.tokenHash);
+    assert.equal(approveItem.tokenHash.includes('cfm_'), false);
+    assert.equal(rejectItem.tokenHash, sha256Hex(rawReject));
+    assert.equal(rejectItem.confirmationId, rejectItem.tokenHash);
+
+    // Store contract strictly separates raw tokens vs hashes
+    await assert.rejects(
+      () => confirmations.approve(approveItem.tokenHash, 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'not_found',
+    );
+    await assert.rejects(
+      () => confirmations.reject(rejectItem.tokenHash, 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'not_found',
+    );
+    await assert.rejects(
+      () => confirmations.approveByHash(rawApprove, 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'not_found',
+    );
+
+    // Bob cannot see, approve, or reject Alice's pending confirmation
+    const bobPendingResp = await fetch(`${url}/confirmations/pending`, {
+      headers: { Authorization: `Bearer ${bobToken}` },
+    });
+    assert.equal(bobPendingResp.status, 200);
+    const bobPending = (await bobPendingResp.json()) as { confirmations: unknown[] };
+    assert.equal(bobPending.confirmations.length, 0);
+
+    const bobApprove = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bobToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tokenHash: approveItem.tokenHash }),
+    });
+    assert.equal(bobApprove.status, 403);
+
+    const bobReject = await fetch(`${url}/confirmations/reject`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bobToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: rejectItem.confirmationId }),
+    });
+    assert.equal(bobReject.status, 403);
+
+    // Invalid/malformed tokens and ambiguous bodies are rejected
+    const rawInHashField = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tokenHash: rawApprove }),
+    });
+    assert.equal(rawInHashField.status, 404);
+
+    const invalidToken = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: 'not-a-valid-token' }),
+    });
+    assert.equal(invalidToken.status, 404);
+
+    const bothFields = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        confirmationId: approveItem.confirmationId,
+        tokenHash: approveItem.tokenHash,
+      }),
+    });
+    assert.equal(bothFields.status, 400);
+
+    const neitherField = await fetch(`${url}/confirmations/reject`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(neitherField.status, 400);
+
+    // Alice approves via explicit tokenHash returned by /pending
+    const approveOk = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tokenHash: approveItem.tokenHash }),
+    });
+    assert.equal(approveOk.status, 200);
+    assert.equal(((await approveOk.json()) as { status: string }).status, 'approved');
+
+    // Replaying approval fails with 409 conflict
+    const approveReplay = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: approveItem.confirmationId }),
+    });
+    assert.equal(approveReplay.status, 409);
+
+    // Alice rejects via backward-compatible confirmationId returned by /pending
+    const rejectOk = await fetch(`${url}/confirmations/reject`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: rejectItem.confirmationId }),
+    });
+    assert.equal(rejectOk.status, 200);
+    assert.equal(((await rejectOk.json()) as { status: string }).status, 'rejected');
+
+    // Replaying rejection or attempting approval after rejection fails with 409
+    const rejectReplay = await fetch(`${url}/confirmations/reject`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tokenHash: rejectItem.tokenHash }),
+    });
+    assert.equal(rejectReplay.status, 409);
+
+    const approveAfterReject = await fetch(`${url}/confirmations/approve`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${aliceToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirmationId: rawReject }),
+    });
+    assert.equal(approveAfterReject.status, 409);
+
+    // Verify in-memory ConfirmationStore enforces identical tokenHash validation & contract
+    const memStore = new ConfirmationStore(300, config.publicBaseUrl);
+    const memRaw = await issueChallenge(memStore, 'mem-act');
+    const [memItem] = await memStore.getPendingForUser('uid-alice');
+    assert.ok(memItem);
+    assert.equal(memItem.tokenHash, sha256Hex(memRaw));
+    assert.equal(memItem.confirmationId, memItem.tokenHash);
+    await assert.rejects(
+      () => memStore.approve(memItem.tokenHash, 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'not_found',
+    );
+    await assert.rejects(
+      () => memStore.approveByHash('not-a-hash', 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'not_found',
+    );
+    await assert.rejects(
+      () => memStore.approveByHash(memItem.tokenHash, 'uid-bob'),
+      (err: unknown) => err instanceof ConfirmationOwnershipError,
+    );
+    const memApproved = await memStore.approveByHash(memItem.tokenHash, 'uid-alice');
+    assert.equal(memApproved.status, 'approved');
+    await assert.rejects(
+      () => memStore.approveByHash(memItem.tokenHash, 'uid-alice'),
+      (err: unknown) => err instanceof ConfirmationStateError && err.status === 'approved',
+    );
   });
 });

@@ -113,14 +113,46 @@ export const FindFreeTimeInputSchema = z
     'dayStartMinutes must be earlier than dayEndMinutes.',
   );
 
+function validateSupportedActivityFields(
+  value: { notes?: string | null; priority?: 'low' | 'medium' | 'high' },
+  ctx: z.RefinementCtx,
+): void {
+  if (typeof value.notes === 'string' && value.notes.trim().length > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['notes'],
+      message:
+        '"notes" is not supported by the MyPlan Android scheduleBlocks Firestore schema and cannot be persisted. Omit "notes" or pass null.',
+    });
+  }
+  if (value.priority !== undefined && value.priority !== 'medium') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['priority'],
+      message: `"priority" value "${value.priority}" is not supported by the MyPlan Android scheduleBlocks Firestore schema and cannot be persisted. Omit "priority" or use default "medium".`,
+    });
+  }
+}
+
 const ActivityPayloadFields = {
   goalId: z.string().min(1).max(128).nullable().optional(),
   title: z.string().trim().min(1).max(200),
-  notes: z.string().max(2000).nullable().optional(),
+  notes: z
+    .string()
+    .max(2000)
+    .nullable()
+    .optional()
+    .describe(
+      'Unsupported by the MyPlan Android scheduleBlocks schema. Non-empty values are rejected; omit or pass null.',
+    ),
   date: IsoDateSchema,
   startMinutes: MinutesFromMidnightSchema,
   durationMinutes: DurationMinutesSchema,
-  priority: PrioritySchema.optional().default('medium'),
+  priority: PrioritySchema.optional()
+    .default('medium')
+    .describe(
+      'Unsupported by the MyPlan Android scheduleBlocks schema. Only omitted or default "medium" is accepted; "low"/"high" are rejected.',
+    ),
   category: z.string().trim().max(80).nullable().optional(),
   status: ActivityStatusSchema.optional().default('planned'),
 };
@@ -131,33 +163,55 @@ export const CreateActivityInputSchema = z
     idempotencyKey: IdempotencyKeySchema,
   })
   .strict()
-  .refine(
-    (v) => v.startMinutes + v.durationMinutes <= 1440,
-    'Activity must end at or before midnight (1440 minutes).',
-  );
+  .superRefine((v, ctx) => {
+    if (v.startMinutes + v.durationMinutes > 1440) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['durationMinutes'],
+        message: 'Activity must end at or before midnight (1440 minutes).',
+      });
+    }
+    validateSupportedActivityFields(v, ctx);
+  });
 
 export const UpdateActivityInputSchema = z
   .object({
     activityId: z.string().min(1).max(128),
     title: z.string().trim().min(1).max(200).optional(),
-    notes: z.string().max(2000).nullable().optional(),
+    notes: z
+      .string()
+      .max(2000)
+      .nullable()
+      .optional()
+      .describe(
+        'Unsupported by the MyPlan Android scheduleBlocks schema. Non-empty values are rejected; omit or pass null.',
+      ),
     date: IsoDateSchema.optional(),
     startMinutes: MinutesFromMidnightSchema.optional(),
     durationMinutes: DurationMinutesSchema.optional(),
     status: ActivityStatusSchema.optional(),
-    priority: PrioritySchema.optional(),
+    priority: PrioritySchema.optional().describe(
+      'Unsupported by the MyPlan Android scheduleBlocks schema. Only omitted or default "medium" is accepted; "low"/"high" are rejected.',
+    ),
     category: z.string().trim().max(80).nullable().optional(),
     goalId: z.string().min(1).max(128).nullable().optional(),
     idempotencyKey: IdempotencyKeySchema,
   })
   .strict()
-  .refine(
-    (v) =>
-      v.startMinutes === undefined ||
-      v.durationMinutes === undefined ||
-      v.startMinutes + v.durationMinutes <= 1440,
-    'Updated activity must end at or before midnight (1440 minutes).',
-  );
+  .superRefine((v, ctx) => {
+    if (
+      v.startMinutes !== undefined &&
+      v.durationMinutes !== undefined &&
+      v.startMinutes + v.durationMinutes > 1440
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['durationMinutes'],
+        message: 'Updated activity must end at or before midnight (1440 minutes).',
+      });
+    }
+    validateSupportedActivityFields(v, ctx);
+  });
 
 export const DeleteActivityInputSchema = z
   .object({
@@ -171,10 +225,16 @@ export const DeleteActivityInputSchema = z
 const DailyPlanItemSchema = z
   .object(ActivityPayloadFields)
   .strict()
-  .refine(
-    (v) => v.startMinutes + v.durationMinutes <= 1440,
-    'Each planned activity must end at or before midnight (1440 minutes).',
-  );
+  .superRefine((v, ctx) => {
+    if (v.startMinutes + v.durationMinutes > 1440) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['durationMinutes'],
+        message: 'Each planned activity must end at or before midnight (1440 minutes).',
+      });
+    }
+    validateSupportedActivityFields(v, ctx);
+  });
 
 export const CreateDailyPlanInputSchema = z
   .object({

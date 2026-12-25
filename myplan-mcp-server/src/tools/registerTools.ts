@@ -1,7 +1,11 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { ZodError } from 'zod';
-import { EntityNotFoundError, OwnershipViolationError } from '../firebase/repository.js';
+import {
+  EntityNotFoundError,
+  OwnershipViolationError,
+  UnsupportedSchemaFieldError,
+} from '../firebase/repository.js';
 import { SchemaNotConfiguredError } from '../firebase/schema.mapping.js';
 import {
   ConfirmationRequiredError,
@@ -109,7 +113,8 @@ function handleToolError(
     err instanceof IdempotencyConflictError ||
     err instanceof IdempotencyInProgressError ||
     err instanceof EntityNotFoundError ||
-    err instanceof OwnershipViolationError
+    err instanceof OwnershipViolationError ||
+    err instanceof UnsupportedSchemaFieldError
   ) {
     return toMcpResponse(
       {
@@ -280,7 +285,8 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
     'create_activity',
     {
       title: 'Create Activity',
-      description: 'Create a scheduled activity for the authenticated MyPlan user (idempotencyKey required).',
+      description:
+        'Create a scheduled activity and linked upcomingActivity for the authenticated MyPlan user (idempotencyKey required). Non-empty notes and non-default priority values are rejected because Android scheduleBlocks does not support them.',
       inputSchema: CreateActivityInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.create_activity.shape,
       annotations: WRITE_ANNOTATIONS,
@@ -293,7 +299,7 @@ export function registerMyPlanTools(server: McpServer, ctx: ToolExecutionContext
     {
       title: 'Update Activity',
       description:
-        'Update an existing activity using Android-verified statuses (planned, in_progress, completed, skipped). Use delete_activity to remove an activity.',
+        'Update an existing activity using Android-verified statuses (planned, in_progress, completed, skipped). Non-empty notes and non-default priority values are rejected. Use delete_activity to remove an activity.',
       inputSchema: UpdateActivityInputSchema.innerType(),
       outputSchema: TOOL_OUTPUT_SCHEMAS.update_activity.shape,
       annotations: WRITE_ANNOTATIONS,

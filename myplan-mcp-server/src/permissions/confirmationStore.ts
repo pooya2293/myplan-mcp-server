@@ -66,7 +66,14 @@ export interface RequireConfirmationParams {
 }
 
 export interface PendingConfirmationListItem {
+  /**
+   * SHA-256 hex tokenHash of the pending confirmation (preserved for backward
+   * compatibility with clients reading `confirmationId` from GET /confirmations/pending).
+   * Raw `cfm_...` execution tokens are never stored or returned here.
+   */
   confirmationId: string;
+  /** Explicit SHA-256 hex identifier matching approveByHash()/rejectByHash() and POST /confirmations/{approve,reject}. */
+  tokenHash: string;
   toolName: string;
   summary: string;
   details: ConfirmationDisplayDetails;
@@ -95,9 +102,14 @@ export class ConfirmationStateError extends Error {
 }
 
 export const CONFIRMATION_TOKEN_PATTERN = /^cfm_[A-Za-z0-9_-]{32,128}$/;
+export const CONFIRMATION_TOKEN_HASH_PATTERN = /^[a-f0-9]{64}$/;
 
 export function isValidConfirmationTokenFormat(token: string): boolean {
   return CONFIRMATION_TOKEN_PATTERN.test(token);
+}
+
+export function isValidConfirmationTokenHash(hash: string): boolean {
+  return CONFIRMATION_TOKEN_HASH_PATTERN.test(hash);
 }
 
 export function generateConfirmationToken(): string {
@@ -144,9 +156,13 @@ export function effectiveStatus(record: ConfirmationRecord, now = Date.now()): C
 
 export interface ConfirmationStoreLike {
   requireOrConsume(params: RequireConfirmationParams): Promise<void>;
+  /** Approves a pending confirmation using its raw `cfm_...` execution token only. */
   approve(confirmationId: string, firebaseUid: string): Promise<ConfirmationDecisionResult>;
+  /** Approves a pending confirmation using its 64-char lowercase hex SHA-256 `tokenHash` only. */
   approveByHash(tokenHash: string, firebaseUid: string): Promise<ConfirmationDecisionResult>;
+  /** Rejects a pending confirmation using its raw `cfm_...` execution token only. */
   reject(confirmationId: string, firebaseUid: string): Promise<ConfirmationDecisionResult>;
+  /** Rejects a pending confirmation using its 64-char lowercase hex SHA-256 `tokenHash` only. */
   rejectByHash(tokenHash: string, firebaseUid: string): Promise<ConfirmationDecisionResult>;
   getStatusByToken(rawToken: string): Promise<{ exists: boolean; status: ConfirmationStatus | 'not_found'; tokenHash?: string }>;
   getForOwnerByHash(tokenHash: string, firebaseUid: string): Promise<PublicConfirmationSummary>;
@@ -243,6 +259,9 @@ export class ConfirmationStore implements ConfirmationStoreLike {
     firebaseUid: string,
     decision: 'approved' | 'rejected',
   ): ConfirmationDecisionResult {
+    if (!isValidConfirmationTokenHash(tokenHash)) {
+      throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
+    }
     const now = Date.now();
     const record = this.records.get(tokenHash);
     if (!record) {
@@ -322,6 +341,9 @@ export class ConfirmationStore implements ConfirmationStoreLike {
     tokenHash: string,
     firebaseUid: string,
   ): Promise<PublicConfirmationSummary> {
+    if (!isValidConfirmationTokenHash(tokenHash)) {
+      throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
+    }
     const record = this.records.get(tokenHash);
     if (!record) {
       throw new ConfirmationStateError('not_found', 'Confirmation request not found.');
@@ -404,6 +426,7 @@ export class ConfirmationStore implements ConfirmationStoreLike {
         if (status === 'pending' || status === 'approved') {
           results.push({
             confirmationId: record.tokenHash,
+            tokenHash: record.tokenHash,
             toolName: record.toolName,
             summary: record.summary,
             details: { ...record.details, consequences: [...record.details.consequences] },

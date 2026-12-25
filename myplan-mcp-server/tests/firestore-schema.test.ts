@@ -17,17 +17,24 @@ import {
   SERVER_TIMESTAMP_SENTINEL,
   buildScheduleBlockCreatePayload,
   buildScheduleBlockUpdatePayload,
+  buildUpcomingActivityCreatePayload,
+  buildUpcomingActivityUpdatePayload,
   buildUserCollectionPath,
   decodeGoalItem,
   decodeScheduleBlock,
   decodeUserProfile,
   extractBaseBlockId,
+  formatDurationLabel,
   normalizeFillHex,
   parseTimeToMinutes,
   sanitizeFirestoreDocId,
   splitBlockRangeAcrossNoon,
 } from '../src/firebase/myplanCodec.js';
-import { EntityNotFoundError, OwnershipViolationError } from '../src/firebase/repository.js';
+import {
+  EntityNotFoundError,
+  OwnershipViolationError,
+  UnsupportedSchemaFieldError,
+} from '../src/firebase/repository.js';
 import {
   MYPLAN_SCHEMA_MAPPING,
   SchemaNotConfiguredError,
@@ -204,6 +211,103 @@ describe('MyPlan Verified Firestore Schema & Codec', () => {
     assert.equal('notes' in payload, false, 'scheduleBlocks has no notes field');
     assert.equal('priority' in payload, false, 'scheduleBlocks has no priority field');
     assert.equal('title' in payload, false, 'scheduleBlocks uses label, not title');
+  });
+
+  it('rejects unsupported non-empty notes and non-default priority instead of silently dropping them', () => {
+    assert.throws(
+      () =>
+        buildScheduleBlockCreatePayload('uid-alice', {
+          title: 'Has notes',
+          notes: 'Should not be dropped',
+          date: '2026-12-23',
+          startMinutes: 540,
+          durationMinutes: 60,
+        }),
+      (err: unknown) => err instanceof UnsupportedSchemaFieldError && err.field === 'notes',
+    );
+    assert.throws(
+      () =>
+        buildScheduleBlockCreatePayload('uid-alice', {
+          title: 'High priority',
+          priority: 'high',
+          date: '2026-12-23',
+          startMinutes: 540,
+          durationMinutes: 60,
+        }),
+      (err: unknown) => err instanceof UnsupportedSchemaFieldError && err.field === 'priority',
+    );
+    assert.throws(
+      () =>
+        buildScheduleBlockUpdatePayload(
+          { activityId: 'blk-1', notes: 'Updated note' },
+          { startTime: '09:00', endTime: '10:00' },
+        ),
+      (err: unknown) => err instanceof UnsupportedSchemaFieldError && err.field === 'notes',
+    );
+    assert.throws(
+      () =>
+        buildScheduleBlockUpdatePayload(
+          { activityId: 'blk-1', priority: 'low' },
+          { startTime: '09:00', endTime: '10:00' },
+        ),
+      (err: unknown) => err instanceof UnsupportedSchemaFieldError && err.field === 'priority',
+    );
+
+    // Omitted, null, empty notes and default "medium" priority remain accepted.
+    const okCreate = buildScheduleBlockCreatePayload('uid-alice', {
+      title: 'Compatible',
+      notes: '',
+      priority: 'medium',
+      date: '2026-12-23',
+      startMinutes: 540,
+      durationMinutes: 60,
+    });
+    assert.equal('notes' in okCreate, false);
+    assert.equal('priority' in okCreate, false);
+  });
+
+  it('builds verified upcomingActivities create/update payloads without nulls or fabricated refs', () => {
+    assert.equal(formatDurationLabel(45), '45m');
+    assert.equal(formatDurationLabel(60), '1h');
+    assert.equal(formatDurationLabel(90), '1h 30m');
+
+    const up = buildUpcomingActivityCreatePayload(
+      'uid-alice',
+      {
+        title: 'Deep Focus',
+        date: '2026-12-23',
+        startMinutes: 600,
+        durationMinutes: 90,
+        status: 'planned',
+        goalId: null,
+        category: 'code',
+      },
+      '2026-12-23_mcp-1-am',
+      2,
+    );
+    assert.equal(up['userId'], 'uid-alice');
+    assert.equal(up['dateKey'], '2026-12-23');
+    assert.equal(up['title'], 'Deep Focus');
+    assert.equal(up['durationLabel'], '1h 30m');
+    assert.equal(up['progressFraction'], 0);
+    assert.equal(up['completed'], false);
+    assert.equal(up['linkedBlockId'], '2026-12-23_mcp-1-am');
+    assert.equal(up['sortOrder'], 2);
+    assert.equal('goalId' in up, false);
+    assert.equal('activityId' in up, false);
+    assert.equal('scheduledActivityId' in up, false);
+
+    const upPatch = buildUpcomingActivityUpdatePayload(
+      { activityId: '2026-12-23_mcp-1-am', title: 'Renamed', status: 'completed', goalId: null },
+      { startTime: '10:00', endTime: '11:30' },
+    );
+    assert.equal('userId' in upPatch, false);
+    assert.equal('createdAt' in upPatch, false);
+    assert.equal(upPatch['title'], 'Renamed');
+    assert.equal(upPatch['completed'], true);
+    assert.equal(upPatch['progressFraction'], 1);
+    assert.equal(upPatch['goalId'], DELETE_FIELD_SENTINEL);
+    assert.equal(upPatch['updatedAt'], SERVER_TIMESTAMP_SENTINEL);
   });
 
   it('splits blocks across noon (12:00) matching WellnessRepository.splitBlocksForRange', () => {
@@ -486,19 +590,26 @@ describe('FirestoreMyPlanRepository (In-Memory Firestore Matching firestore.rule
     assert.ok(db.docs.has(`users/uid-alice/scheduleBlocks/${baseId}-am`));
     assert.ok(db.docs.has(`users/uid-alice/scheduleBlocks/${baseId}-pm`));
 
-    // Seed linked upcomingActivity, scheduledActivity, and canonical goalActivity (must be preserved!)
+    // createActivity atomically creates a linked upcomingActivity without fabricating scheduledActivities/goalActivities
+    const autoUpcoming = db.docs.get(`users/uid-alice/upcomingActivities/act-${baseId}`);
+    assert.ok(autoUpcoming);
+    assert.equal(autoUpcoming['linkedBlockId'], `${baseId}-am`);
+    assert.equal(autoUpcoming['durationLabel'], '2h');
+    assert.equal(autoUpcoming['goalId'], 'g-1');
+    assert.equal('activityId' in autoUpcoming, false);
+    assert.equal('scheduledActivityId' in autoUpcoming, false);
+    assert.equal(
+      [...db.docs.keys()].some((k) => k.startsWith('users/uid-alice/scheduledActivities/')),
+      false,
+    );
+    assert.equal(
+      [...db.docs.keys()].some((k) => k.startsWith('users/uid-alice/goalActivities/')),
+      false,
+    );
+
+    // Seed Android-style scheduledActivity link on the existing upcomingActivity and canonical goalActivity (must be preserved!)
     db.seed(`users/uid-alice/upcomingActivities/act-${baseId}`, {
-      userId: 'uid-alice',
-      dateKey: '2026-12-23',
-      title: 'Coding Sprint (11:00)',
-      durationLabel: '2h',
-      progressFraction: 0.2,
-      fillHex: 0xff8abce2,
-      iconKey: 'code',
-      completed: false,
-      linkedBlockId: `${baseId}-am`,
-      sortOrder: 0,
-      goalId: 'g-1',
+      ...autoUpcoming,
       scheduledActivityId: 'sa-1',
     });
     db.seed('users/uid-alice/scheduledActivities/sa-1', {
@@ -544,6 +655,13 @@ describe('FirestoreMyPlanRepository (In-Memory Firestore Matching firestore.rule
     const afterUpdate = db.docs.get(`users/uid-alice/scheduleBlocks/${created.id}`);
     assert.ok(afterUpdate);
     assert.equal('goalId' in afterUpdate, false);
+
+    // Linked upcomingActivity stays synced on update (completed, progressFraction, goalId deleted)
+    const afterUpcomingUpdate = db.docs.get(`users/uid-alice/upcomingActivities/act-${baseId}`);
+    assert.ok(afterUpcomingUpdate);
+    assert.equal(afterUpcomingUpdate['completed'], true);
+    assert.equal(afterUpcomingUpdate['progressFraction'], 1);
+    assert.equal('goalId' in afterUpcomingUpdate, false);
 
     // Alice explicitly deletes -> cascades to both -am/-pm blocks, upcomingActivity, scheduledActivity
     const deleted = await repo.deleteActivity('uid-alice', {
@@ -619,7 +737,14 @@ describe('FirestoreMyPlanRepository (In-Memory Firestore Matching firestore.rule
     assert.deepEqual(derived.activityIds, result.plan.activityIds);
     assert.equal(await repo.getDailyPlan('uid-alice', '2026-12-30'), null);
 
-    // Chunk size verification: 360 single-period creates split into batches of 350 and 10
+    // Each created activity has a linked upcomingActivity created atomically
+    const createdUpcoming = [...db.docs.entries()].filter(
+      ([path, data]) =>
+        path.startsWith('users/uid-alice/upcomingActivities/') && data['dateKey'] === '2026-12-23',
+    );
+    assert.equal(createdUpcoming.length, 2);
+
+    // Chunk size verification: 360 single-period creates + 360 linked upcomingActivities = 720 ops -> [350, 350, 20]
     const bulkDb = new InMemoryFirestore();
     const bulkRepo = new FirestoreMyPlanRepository(bulkDb, makeTestSchema(true), {
       fieldValues: { serverTimestamp: () => MOCK_SERVER_TS, delete: () => MOCK_DELETE_FIELD },
@@ -635,7 +760,7 @@ describe('FirestoreMyPlanRepository (In-Memory Firestore Matching firestore.rule
       replaceExisting: false,
       activities: manyActivities,
     });
-    assert.deepEqual(bulkDb.batchCommitSizes, [350, 10]);
+    assert.deepEqual(bulkDb.batchCommitSizes, [350, 350, 20]);
   });
 
   it('cleans up orphaned upcomingActivities and unreferenced scheduledActivities on replaceExisting=true without touching other dates or goal templates', async () => {
