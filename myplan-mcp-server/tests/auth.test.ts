@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import type { Server } from 'node:http';
 import { describe, it } from 'node:test';
+import cookieParser from 'cookie-parser';
+import express from 'express';
 import type { Auth } from 'firebase-admin/auth';
 import {
   FirestoreOAuthStore,
@@ -17,9 +20,11 @@ import {
   GOOGLE_JWKS_URI,
   IdentityVerificationError,
 } from '../src/auth/googleVerifier.js';
+import { createOAuthRouter } from '../src/auth/oauthRoutes.js';
 import { OAuthError, OAuthService } from '../src/auth/oauthService.js';
 import {
   FirestoreRateLimitStore,
+  InMemoryRateLimitStore,
   RATE_LIMIT_COLLECTION,
 } from '../src/auth/rateLimiter.js';
 import { renderGoogleSignInPage } from '../src/auth/signInPage.js';
@@ -1104,5 +1109,305 @@ describe('Stage 3 OAuth Hardening: Resource Binding, DCR Cap, JWKS & Rate Limiti
 
     await storeA.purgeExpired(Date.now() + 120_000);
     assert.equal(db.docs.size, 0);
+  });
+});
+
+describe('OAuth Route Diagnostic Logging Security', () => {
+  it('logs correlated request/outcome entries for register, authorize, token, and rate-limits without leaking sensitive values', async () => {
+    const config = loadConfig({
+      NODE_ENV: 'test',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://mcp.example.test',
+      GOOGLE_OAUTH_CLIENT_ID: 'google-client-id.apps.googleusercontent.com',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'test-only-google-secret',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      ACCESS_TOKEN_TTL_SECONDS: '900',
+      RATE_LIMIT_REGISTER_PER_HOUR: '3',
+    });
+    const store = new OAuthTokenStore();
+    const oauth = new OAuthService(config, store, null);
+    const limiter = new InMemoryRateLimitStore();
+
+    const app = express();
+    app.use(express.json());
+    app.use(express.urlencoded({ extended: false }));
+    app.use(cookieParser());
+    app.use(createOAuthRouter(oauth, config, undefined, limiter));
+
+    const server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+
+    const logs: Array<{ level: 'info' | 'warn' | 'error'; message: unknown; payload: Record<string, unknown> }> = [];
+    const origInfo = console.info;
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.info = (msg: unknown, payload: unknown) => {
+      logs.push({ level: 'info', message: msg, payload: (payload ?? {}) as Record<string, unknown> });
+    };
+    console.warn = (msg: unknown, payload: unknown) => {
+      logs.push({ level: 'warn', message: msg, payload: (payload ?? {}) as Record<string, unknown> });
+    };
+    console.error = (msg: unknown, payload: unknown) => {
+      logs.push({ level: 'error', message: msg, payload: (payload ?? {}) as Record<string, unknown> });
+    };
+
+    const sensitiveValues: string[] = [];
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr !== 'string');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      const getCompleted = (path: string) =>
+        logs.filter((l) => l.message === 'OAuth request completed' && l.payload['path'] === path);
+      const getReceived = (path: string) =>
+        logs.filter((l) => l.message === 'OAuth request received' && l.payload['path'] === path);
+
+      // 1. POST /oauth/register success (confidential client to verify client_secret is never logged)
+      const validRedirectUri = 'https://chatgpt.com/connector_platform_oauth_redirect/logging-ok';
+      sensitiveValues.push(validRedirectUri);
+      const regOkResp = await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          client_name: 'ChatGPT Diag Test',
+          redirect_uris: [validRedirectUri],
+          token_endpoint_auth_method: 'client_secret_post',
+        }),
+      });
+      assert.equal(regOkResp.status, 201);
+      const client = (await regOkResp.json()) as {
+        client_id: string;
+        client_secret?: string;
+        redirect_uris: string[];
+      };
+      assert.ok(client.client_secret);
+      sensitiveValues.push(client.client_secret);
+
+      const regOkDone = getCompleted('/oauth/register')[0]!;
+      const regOkRecv = getReceived('/oauth/register')[0]!;
+      assert.equal(typeof regOkDone.payload['requestId'], 'string');
+      assert.equal(regOkDone.payload['requestId'], regOkRecv.payload['requestId']);
+      assert.equal(regOkDone.payload['status'], 201);
+      assert.equal(regOkDone.payload['outcome'], 'ok');
+
+      // 2. POST /oauth/register rejected: invalid_redirect_uri
+      const badRedirectUri = 'https://evil.example.org/steal-secret-redirect';
+      sensitiveValues.push(badRedirectUri);
+      const regBadUriResp = await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uris: [badRedirectUri],
+        }),
+      });
+      assert.equal(regBadUriResp.status, 400);
+      const regBadUriDone = getCompleted('/oauth/register')[1]!;
+      assert.equal(regBadUriDone.level, 'warn');
+      assert.equal(regBadUriDone.payload['status'], 400);
+      assert.equal(regBadUriDone.payload['outcome'], 'rejected');
+      assert.equal(regBadUriDone.payload['errorType'], 'invalid_redirect_uri');
+      assert.equal(regBadUriDone.payload['reason'], 'redirect_uri_not_allowed');
+      assert.notEqual(regBadUriDone.payload['requestId'], regOkDone.payload['requestId']);
+
+      // 3. POST /oauth/register rejected: invalid_client_metadata (Zod error)
+      const regBadMetaResp = await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: ['not-a-valid-url-secret'] }),
+      });
+      sensitiveValues.push('not-a-valid-url-secret');
+      assert.equal(regBadMetaResp.status, 400);
+      const regBadMetaDone = getCompleted('/oauth/register')[2]!;
+      assert.equal(regBadMetaDone.payload['errorType'], 'invalid_client_metadata');
+      assert.equal(regBadMetaDone.payload['reason'], 'invalid_client_metadata');
+
+      // 4. POST /oauth/register rate-limited (429)
+      const regRateResp = await fetch(`${baseUrl}/oauth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uris: [validRedirectUri] }),
+      });
+      assert.equal(regRateResp.status, 429);
+      const regRateDone = getCompleted('/oauth/register')[3]!;
+      assert.equal(regRateDone.payload['status'], 429);
+      assert.equal(regRateDone.payload['outcome'], 'rejected');
+      assert.equal(regRateDone.payload['errorType'], 'rate_limit_exceeded');
+      assert.equal(regRateDone.payload['reason'], 'rate_limit_exceeded');
+
+      // 5. GET /oauth/authorize success (200)
+      const pkceVerifier = crypto.randomBytes(32).toString('base64url');
+      const codeChallenge = computePkceS256Challenge(pkceVerifier);
+      const clientState = 'super-secret-oauth-state-value-12345';
+      const secretCookie = 'secret-cookie-value-98765';
+      sensitiveValues.push(pkceVerifier, codeChallenge, clientState, secretCookie);
+
+      const authParams = new URLSearchParams({
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: validRedirectUri,
+        state: clientState,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      });
+      const authOkResp = await fetch(`${baseUrl}/oauth/authorize?${authParams.toString()}`, {
+        headers: {
+          Accept: 'text/html',
+          Cookie: `myplan_oauth_state_nonce=${secretCookie}`,
+        },
+      });
+      assert.equal(authOkResp.status, 200);
+      const authOkDone = getCompleted('/oauth/authorize')[0]!;
+      const authOkRecv = getReceived('/oauth/authorize')[0]!;
+      assert.equal(authOkDone.payload['requestId'], authOkRecv.payload['requestId']);
+      assert.equal(authOkDone.payload['status'], 200);
+      assert.equal(authOkDone.payload['outcome'], 'ok');
+      assert.equal(authOkDone.payload['validationResult'], 'valid');
+      assert.equal(authOkDone.payload['errorType'], undefined);
+
+      // 6. GET /oauth/authorize failure: invalid_request (missing params)
+      const authMissingResp = await fetch(`${baseUrl}/oauth/authorize?state=${clientState}`, {
+        headers: { Accept: 'application/json' },
+      });
+      assert.equal(authMissingResp.status, 400);
+      const authMissingDone = getCompleted('/oauth/authorize')[1]!;
+      assert.equal(authMissingDone.payload['validationResult'], 'invalid');
+      assert.equal(authMissingDone.payload['errorType'], 'invalid_request');
+      assert.equal(authMissingDone.payload['outcome'], 'rejected');
+
+      // 7. GET /oauth/authorize failure: invalid_redirect_uri
+      const authBadUriParams = new URLSearchParams({
+        response_type: 'code',
+        client_id: client.client_id,
+        redirect_uri: badRedirectUri,
+        state: clientState,
+        code_challenge: codeChallenge,
+        code_challenge_method: 'S256',
+      });
+      const authBadUriResp = await fetch(
+        `${baseUrl}/oauth/authorize?${authBadUriParams.toString()}`,
+        { headers: { Accept: 'application/json' } },
+      );
+      assert.equal(authBadUriResp.status, 400);
+      const authBadUriDone = getCompleted('/oauth/authorize')[2]!;
+      assert.equal(authBadUriDone.payload['validationResult'], 'invalid');
+      assert.equal(authBadUriDone.payload['errorType'], 'invalid_redirect_uri');
+
+      // 8. POST /oauth/token success (authorization_code + refresh_token)
+      const testEmail = 'secret-user-email@example.com';
+      const testUid = 'secret-firebase-uid-777';
+      const googleCode = 'secret-google-oauth-code-555';
+      sensitiveValues.push(testEmail, testUid, googleCode);
+
+      const authCode = await oauth.issueAuthorizationCode({
+        clientId: client.client_id,
+        redirectUri: validRedirectUri,
+        codeChallenge,
+        scopes: ['myplan:read'],
+        firebaseUid: testUid,
+        email: testEmail,
+        displayName: 'Secret User',
+      });
+      sensitiveValues.push(authCode);
+
+      const tokOkResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: authCode,
+          client_id: client.client_id,
+          client_secret: client.client_secret,
+          redirect_uri: validRedirectUri,
+          code_verifier: pkceVerifier,
+        }),
+      });
+      assert.equal(tokOkResp.status, 200);
+      const pair1 = (await tokOkResp.json()) as { access_token: string; refresh_token: string };
+      sensitiveValues.push(pair1.access_token, pair1.refresh_token);
+
+      const tokOkDone = getCompleted('/oauth/token')[0]!;
+      const tokOkRecv = getReceived('/oauth/token')[0]!;
+      assert.equal(tokOkDone.payload['requestId'], tokOkRecv.payload['requestId']);
+      assert.equal(tokOkDone.payload['status'], 200);
+      assert.equal(tokOkDone.payload['outcome'], 'ok');
+
+      const refreshResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: pair1.refresh_token,
+          client_id: client.client_id,
+          client_secret: client.client_secret,
+        }),
+      });
+      assert.equal(refreshResp.status, 200);
+      const pair2 = (await refreshResp.json()) as { access_token: string; refresh_token: string };
+      sensitiveValues.push(pair2.access_token, pair2.refresh_token);
+      assert.equal(getCompleted('/oauth/token')[1]!.payload['outcome'], 'ok');
+
+      // 9. POST /oauth/token failures: missing client_id, invalid_grant, unsupported_grant_type
+      const missingClientResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: googleCode,
+          code_verifier: pkceVerifier,
+        }),
+      });
+      assert.equal(missingClientResp.status, 400);
+      const missingClientDone = getCompleted('/oauth/token')[2]!;
+      assert.equal(missingClientDone.payload['outcome'], 'rejected');
+      assert.equal(missingClientDone.payload['errorType'], 'invalid_request');
+
+      const badGrantResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: authCode,
+          client_id: client.client_id,
+          client_secret: client.client_secret,
+          redirect_uri: validRedirectUri,
+          code_verifier: 'wrong-verifier-secret-value',
+        }),
+      });
+      sensitiveValues.push('wrong-verifier-secret-value');
+      assert.equal(badGrantResp.status, 400);
+      assert.equal(getCompleted('/oauth/token')[3]!.payload['errorType'], 'invalid_grant');
+
+      const unsupportedGrantResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'client_credentials',
+          client_id: client.client_id,
+        }),
+      });
+      assert.equal(unsupportedGrantResp.status, 400);
+      assert.equal(getCompleted('/oauth/token')[4]!.payload['errorType'], 'unsupported_grant_type');
+
+      // Verify zero sensitive values or query strings appear in ANY emitted log line
+      const serializedLogs = JSON.stringify(logs);
+      for (const secret of sensitiveValues) {
+        assert.ok(
+          !serializedLogs.includes(secret),
+          `Sensitive value leaked into OAuth diagnostic logs`,
+        );
+      }
+      assert.ok(!serializedLogs.includes('?'));
+      assert.ok(!serializedLogs.includes('client_secret_post'));
+      assert.ok(!serializedLogs.includes('ChatGPT Diag Test'));
+      assert.ok(!serializedLogs.includes(client.client_id));
+    } finally {
+      console.info = origInfo;
+      console.warn = origWarn;
+      console.error = origError;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

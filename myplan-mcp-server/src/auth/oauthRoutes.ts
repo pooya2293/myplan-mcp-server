@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { z } from 'zod';
 import type { ServerConfig } from '../config/env.js';
@@ -41,14 +42,159 @@ const AuthorizeQuerySchema = z.object({
   resource: z.string().optional(),
 });
 
+type LoggedOAuthEndpoint = 'register' | 'authorize' | 'token';
+
+interface OAuthDiagnosticState {
+  requestId: string;
+  endpoint: LoggedOAuthEndpoint;
+  method: string;
+  path: string;
+  startedAt: number;
+  outcome?: 'ok' | 'rejected' | 'error';
+  validationResult?: 'valid' | 'invalid';
+  errorType?: string;
+  reason?: string;
+}
+
+const ALLOWED_OAUTH_ERROR_TYPES = new Set([
+  'invalid_request',
+  'invalid_client',
+  'invalid_client_metadata',
+  'invalid_redirect_uri',
+  'invalid_grant',
+  'invalid_scope',
+  'invalid_target',
+  'unsupported_response_type',
+  'unsupported_grant_type',
+  'access_denied',
+  'temporarily_unavailable',
+  'rate_limit_exceeded',
+  'server_error',
+]);
+
+function toSafeOAuthErrorType(value: unknown): string {
+  return typeof value === 'string' && ALLOWED_OAUTH_ERROR_TYPES.has(value)
+    ? value
+    : 'server_error';
+}
+
+function getSafeRegisterReason(errorType: string): string {
+  switch (errorType) {
+    case 'invalid_redirect_uri':
+      return 'redirect_uri_not_allowed';
+    case 'invalid_client_metadata':
+      return 'invalid_client_metadata';
+    case 'temporarily_unavailable':
+      return 'client_limit_reached';
+    case 'invalid_request':
+      return 'registration_request_rejected';
+    case 'rate_limit_exceeded':
+      return 'rate_limit_exceeded';
+    default:
+      return 'unexpected_error';
+  }
+}
+
+function getOAuthDiagnostic(res: Response): OAuthDiagnosticState | undefined {
+  return res.locals['oauthDiagnostic'] as OAuthDiagnosticState | undefined;
+}
+
+function recordOAuthDiagnostic(
+  res: Response,
+  patch: Partial<
+    Pick<OAuthDiagnosticState, 'outcome' | 'validationResult' | 'errorType' | 'reason'>
+  >,
+): void {
+  const state = getOAuthDiagnostic(res);
+  if (!state) return;
+  Object.assign(state, patch);
+}
+
+function attachOAuthDiagnostics(
+  endpoint: LoggedOAuthEndpoint,
+  routePath: string,
+): (req: Request, res: Response, next: () => void) => void {
+  return (req: Request, res: Response, next: () => void) => {
+    const state: OAuthDiagnosticState = {
+      requestId: crypto.randomUUID(),
+      endpoint,
+      method: req.method,
+      path: routePath,
+      startedAt: Date.now(),
+    };
+    res.locals['oauthDiagnostic'] = state;
+
+    console.info('OAuth request received', {
+      requestId: state.requestId,
+      method: state.method,
+      path: state.path,
+    });
+
+    res.on('finish', () => {
+      const status = res.statusCode;
+      const durationMs = Math.max(0, Date.now() - state.startedAt);
+      const errorType =
+        state.errorType ?? (status === 429 ? 'rate_limit_exceeded' : undefined);
+      const outcome =
+        state.outcome ?? (status >= 500 ? 'error' : status >= 400 ? 'rejected' : 'ok');
+
+      const entry: Record<string, string | number> = {
+        requestId: state.requestId,
+        method: state.method,
+        path: state.path,
+        status,
+        durationMs,
+        outcome,
+      };
+      if (state.endpoint === 'authorize' && state.validationResult) {
+        entry['validationResult'] = state.validationResult;
+      }
+      if (errorType) {
+        entry['errorType'] = errorType;
+      }
+      if (state.endpoint === 'register') {
+        const reason = state.reason ?? (status === 429 ? 'rate_limit_exceeded' : undefined);
+        if (reason) {
+          entry['reason'] = reason;
+        }
+      }
+
+      if (status >= 500) {
+        console.error('OAuth request completed', entry);
+      } else if (status >= 400) {
+        console.warn('OAuth request completed', entry);
+      } else {
+        console.info('OAuth request completed', entry);
+      }
+    });
+
+    next();
+  };
+}
+
 function handleOAuthError(res: Response, err: unknown): void {
   if (err instanceof OAuthError) {
+    const safeErrorType = toSafeOAuthErrorType(err.oauthError);
+    recordOAuthDiagnostic(res, {
+      outcome: err.statusCode >= 500 ? 'error' : 'rejected',
+      errorType: safeErrorType,
+      reason:
+        getOAuthDiagnostic(res)?.endpoint === 'register'
+          ? getSafeRegisterReason(safeErrorType)
+          : undefined,
+    });
     res.status(err.statusCode).json({
       error: err.oauthError,
       error_description: err.message,
     });
     return;
   }
+  recordOAuthDiagnostic(res, {
+    outcome: 'error',
+    errorType: 'server_error',
+    reason:
+      getOAuthDiagnostic(res)?.endpoint === 'register' ? 'unexpected_error' : undefined,
+  });
   res.status(500).json({
     error: 'server_error',
     error_description: 'An unexpected OAuth error occurred.',
@@ -175,72 +321,104 @@ export function createOAuthRouter(
   router.post('/oauth/userinfo', requireBearerAuth(oauth, config), userInfoHandler);
 
   // Dynamic Client Registration (RFC 7591) for ChatGPT / MCP clients
-  router.post('/oauth/register', registerLimiter, async (req: Request, res: Response) => {
-    try {
-      const parsed = RegisterClientSchema.parse(req.body);
-      const client = await oauth.registerDynamicClient(parsed);
-      res.status(201).json(client);
-    } catch (err) {
-      if (err instanceof z.ZodError) {
-        res.status(400).json({ error: 'invalid_client_metadata', details: err.flatten() });
-        return;
+  router.post(
+    '/oauth/register',
+    attachOAuthDiagnostics('register', '/oauth/register'),
+    registerLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const parsed = RegisterClientSchema.parse(req.body);
+        const client = await oauth.registerDynamicClient(parsed);
+        recordOAuthDiagnostic(res, { outcome: 'ok' });
+        res.status(201).json(client);
+      } catch (err) {
+        if (err instanceof z.ZodError) {
+          recordOAuthDiagnostic(res, {
+            outcome: 'rejected',
+            errorType: 'invalid_client_metadata',
+            reason: 'invalid_client_metadata',
+          });
+          res.status(400).json({ error: 'invalid_client_metadata', details: err.flatten() });
+          return;
+        }
+        handleOAuthError(res, err);
       }
-      handleOAuthError(res, err);
-    }
-  });
+    },
+  );
 
   // OAuth 2.1 Authorization Endpoint -> renders dedicated Google Sign-In page
-  router.get('/oauth/authorize', authorizeLimiter, async (req: Request, res: Response) => {
-    try {
-      const parsed = AuthorizeQuerySchema.parse(req.query);
-      const { client, scopes } = await oauth.validateAuthorizeRequest(parsed);
-      const { pendingState, browserNonce, clientName } = await oauth.createPendingGoogleLogin({
-        clientId: client.clientId,
-        clientName: client.clientName,
-        redirectUri: parsed.redirect_uri,
-        clientState: parsed.state,
-        codeChallenge: parsed.code_challenge,
-        scopes,
-        resource: parsed.resource,
-      });
+  router.get(
+    '/oauth/authorize',
+    attachOAuthDiagnostics('authorize', '/oauth/authorize'),
+    authorizeLimiter,
+    async (req: Request, res: Response) => {
+      try {
+        const parsed = AuthorizeQuerySchema.parse(req.query);
+        const { client, scopes } = await oauth.validateAuthorizeRequest(parsed);
+        const { pendingState, browserNonce, clientName } = await oauth.createPendingGoogleLogin({
+          clientId: client.clientId,
+          clientName: client.clientName,
+          redirectUri: parsed.redirect_uri,
+          clientState: parsed.state,
+          codeChallenge: parsed.code_challenge,
+          scopes,
+          resource: parsed.resource,
+        });
 
-      res.cookie(STATE_COOKIE, browserNonce, {
-        ...stateCookieOptions,
-        maxAge: 10 * 60 * 1000,
-      });
-      res.setHeader('Cache-Control', 'no-store');
-      res.setHeader('Pragma', 'no-cache');
-      res.setHeader('Content-Security-Policy', SIGN_IN_CSP_HEADER);
-      res
-        .status(200)
-        .type('html')
-        .send(renderGoogleSignInPage({ clientName, scopes, pendingState }));
-    } catch (err) {
-      if (err instanceof z.ZodError) {
-        sendBrowserOrJsonError(
-          req,
-          res,
-          400,
-          'invalid_request',
-          'Invalid authorization request',
-          'The connection request is missing required OAuth parameters.',
-        );
-        return;
+        res.cookie(STATE_COOKIE, browserNonce, {
+          ...stateCookieOptions,
+          maxAge: 10 * 60 * 1000,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Content-Security-Policy', SIGN_IN_CSP_HEADER);
+        recordOAuthDiagnostic(res, { validationResult: 'valid', outcome: 'ok' });
+        res
+          .status(200)
+          .type('html')
+          .send(renderGoogleSignInPage({ clientName, scopes, pendingState }));
+      } catch (err) {
+        if (err instanceof z.ZodError) {
+          recordOAuthDiagnostic(res, {
+            validationResult: 'invalid',
+            outcome: 'rejected',
+            errorType: 'invalid_request',
+          });
+          sendBrowserOrJsonError(
+            req,
+            res,
+            400,
+            'invalid_request',
+            'Invalid authorization request',
+            'The connection request is missing required OAuth parameters.',
+          );
+          return;
+        }
+        if (err instanceof OAuthError) {
+          recordOAuthDiagnostic(res, {
+            validationResult: 'invalid',
+            outcome: err.statusCode >= 500 ? 'error' : 'rejected',
+            errorType: toSafeOAuthErrorType(err.oauthError),
+          });
+          sendBrowserOrJsonError(
+            req,
+            res,
+            err.statusCode,
+            err.oauthError,
+            'Unable to start sign-in',
+            err.message,
+          );
+          return;
+        }
+        recordOAuthDiagnostic(res, {
+          validationResult: 'invalid',
+          outcome: 'error',
+          errorType: 'server_error',
+        });
+        handleOAuthError(res, err);
       }
-      if (err instanceof OAuthError) {
-        sendBrowserOrJsonError(
-          req,
-          res,
-          err.statusCode,
-          err.oauthError,
-          'Unable to start sign-in',
-          err.message,
-        );
-        return;
-      }
-      handleOAuthError(res, err);
-    }
-  });
+    },
+  );
 
   // Triggered by the "Continue with Google" button on the dedicated Sign-In page.
   router.post('/oauth/google/start', googleAuthLimiter, async (req: Request, res: Response) => {
@@ -406,60 +584,71 @@ export function createOAuthRouter(
   );
 
   // OAuth 2.1 Token Endpoint (supports authorization_code with PKCE and rotating refresh_token)
-  router.post('/oauth/token', tokenLimiter, async (req: Request, res: Response) => {
-    const body = req.body as Record<string, string | undefined>;
-    const grantType = body['grant_type'];
-    const clientId = body['client_id'];
-    const clientSecret = body['client_secret'];
+  router.post(
+    '/oauth/token',
+    attachOAuthDiagnostics('token', '/oauth/token'),
+    tokenLimiter,
+    async (req: Request, res: Response) => {
+      const body = req.body as Record<string, string | undefined>;
+      const grantType = body['grant_type'];
+      const clientId = body['client_id'];
+      const clientSecret = body['client_secret'];
 
-    if (!clientId) {
-      res.status(400).json({ error: 'invalid_request', error_description: 'client_id is required.' });
-      return;
-    }
-
-    try {
-      if (grantType === 'authorization_code') {
-        if (!body['code'] || !body['redirect_uri'] || !body['code_verifier']) {
-          throw new OAuthError(
-            'invalid_request',
-            'code, redirect_uri, and code_verifier are required.',
-          );
-        }
-        const pair = await oauth.exchangeAuthorizationCode({
-          code: body['code'],
-          client_id: clientId,
-          client_secret: clientSecret,
-          redirect_uri: body['redirect_uri'],
-          code_verifier: body['code_verifier'],
-          resource: body['resource'],
+      if (!clientId) {
+        recordOAuthDiagnostic(res, {
+          outcome: 'rejected',
+          errorType: 'invalid_request',
         });
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('Pragma', 'no-cache');
-        res.json(pair);
+        res.status(400).json({ error: 'invalid_request', error_description: 'client_id is required.' });
         return;
       }
 
-      if (grantType === 'refresh_token') {
-        if (!body['refresh_token']) {
-          throw new OAuthError('invalid_request', 'refresh_token is required.');
+      try {
+        if (grantType === 'authorization_code') {
+          if (!body['code'] || !body['redirect_uri'] || !body['code_verifier']) {
+            throw new OAuthError(
+              'invalid_request',
+              'code, redirect_uri, and code_verifier are required.',
+            );
+          }
+          const pair = await oauth.exchangeAuthorizationCode({
+            code: body['code'],
+            client_id: clientId,
+            client_secret: clientSecret,
+            redirect_uri: body['redirect_uri'],
+            code_verifier: body['code_verifier'],
+            resource: body['resource'],
+          });
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Pragma', 'no-cache');
+          recordOAuthDiagnostic(res, { outcome: 'ok' });
+          res.json(pair);
+          return;
         }
-        const pair = await oauth.rotateRefreshToken({
-          refresh_token: body['refresh_token'],
-          client_id: clientId,
-          client_secret: clientSecret,
-          resource: body['resource'],
-        });
-        res.setHeader('Cache-Control', 'no-store');
-        res.setHeader('Pragma', 'no-cache');
-        res.json(pair);
-        return;
-      }
 
-      throw new OAuthError('unsupported_grant_type', 'Unsupported grant_type.');
-    } catch (err) {
-      handleOAuthError(res, err);
-    }
-  });
+        if (grantType === 'refresh_token') {
+          if (!body['refresh_token']) {
+            throw new OAuthError('invalid_request', 'refresh_token is required.');
+          }
+          const pair = await oauth.rotateRefreshToken({
+            refresh_token: body['refresh_token'],
+            client_id: clientId,
+            client_secret: clientSecret,
+            resource: body['resource'],
+          });
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('Pragma', 'no-cache');
+          recordOAuthDiagnostic(res, { outcome: 'ok' });
+          res.json(pair);
+          return;
+        }
+
+        throw new OAuthError('unsupported_grant_type', 'Unsupported grant_type.');
+      } catch (err) {
+        handleOAuthError(res, err);
+      }
+    },
+  );
 
   // RFC 7009 Token Revocation Endpoint
   router.post('/oauth/revoke', async (req: Request, res: Response) => {
