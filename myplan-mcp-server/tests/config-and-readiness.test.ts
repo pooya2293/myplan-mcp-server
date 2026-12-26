@@ -18,6 +18,7 @@ import {
 } from '../src/firebase/schema.mapping.js';
 import { ConfirmationStore } from '../src/permissions/confirmationStore.js';
 import { UserTimezoneStore } from '../src/preferences/timezoneStore.js';
+import { createCachedFirestoreProbe } from '../src/index.js';
 import { createApp, type ReadinessSnapshot } from '../src/server/createApp.js';
 import { IdempotencyStore } from '../src/validation/idempotency.js';
 import { FakeMyPlanRepository } from './helpers/fakeRepository.js';
@@ -310,5 +311,116 @@ describe('Stage 4 Production Config Validation & Schema Verification Consistency
       assert.ok(!throwText.includes('internal-secret-db-host-timeout'));
       assert.equal((JSON.parse(throwText) as { reason: string }).reason, 'dependency_unavailable');
     });
+  });
+
+  it('logs code, name, and truncated/sanitized message on Firestore probe failure while preserving cache, timeout, and fail-closed behavior', async () => {
+    const logged: Array<{ args: unknown[] }> = [];
+    const originalConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      logged.push({ args });
+    };
+
+    try {
+      // 1. Logs code, name, and message (strictly no extra properties)
+      const standardErr = Object.assign(new Error('7 PERMISSION_DENIED: Missing or insufficient permissions.'), {
+        code: 'permission-denied',
+        name: 'FirestoreError',
+        stack: 'SHOULD_NOT_LOG_STACK',
+        details: 'SHOULD_NOT_LOG_DETAILS',
+      });
+      let standardCalls = 0;
+      const standardProbe = createCachedFirestoreProbe(async () => {
+        standardCalls += 1;
+        throw standardErr;
+      });
+      assert.equal(await standardProbe(), false);
+      // Cached within 15s window — must not call probeFn again
+      assert.equal(await standardProbe(), false);
+      assert.equal(standardCalls, 1);
+      assert.equal(logged.length, 1);
+      assert.equal(logged[0]?.args[0], 'Firestore readiness probe failed');
+      const standardPayload = logged[0]?.args[1] as Record<string, unknown>;
+      assert.deepEqual(Object.keys(standardPayload).sort(), ['code', 'message', 'name']);
+      assert.deepEqual(standardPayload, {
+        code: 'permission-denied',
+        name: 'FirestoreError',
+        message: '7 PERMISSION_DENIED: Missing or insufficient permissions.',
+      });
+
+      // 2. Truncates message to max 300 characters
+      const longMessage = 'x'.repeat(450);
+      const longProbe = createCachedFirestoreProbe(async () => {
+        throw new Error(longMessage);
+      });
+      assert.equal(await longProbe(), false);
+      const longPayload = logged[1]?.args[1] as { code: string; name: string; message: string };
+      assert.equal(longPayload.message.length, 300);
+      assert.equal(longPayload.message, 'x'.repeat(300));
+
+      // 3. Falls back to 'Unknown Firestore probe error' when message is not a string or error is null
+      const nonStringCases: unknown[] = [
+        { code: 'unavailable', name: 'ServiceError', message: 12345 },
+        { code: 'internal', name: 'ObjectError', message: { nested: 'doc' } },
+        null,
+      ];
+      for (const badError of nonStringCases) {
+        const probe = createCachedFirestoreProbe(async () => {
+          throw badError;
+        });
+        assert.equal(await probe(), false);
+      }
+      assert.deepEqual(logged[2]?.args[1], {
+        code: 'unavailable',
+        name: 'ServiceError',
+        message: 'Unknown Firestore probe error',
+      });
+      assert.deepEqual(logged[3]?.args[1], {
+        code: 'internal',
+        name: 'ObjectError',
+        message: 'Unknown Firestore probe error',
+      });
+      assert.deepEqual(logged[4]?.args[1], {
+        code: 'unknown',
+        name: 'UnknownError',
+        message: 'Unknown Firestore probe error',
+      });
+
+      // 4. Redacts tokens, private keys, and service account/user emails inside message
+      const secretErr = new Error(
+        'Auth failed for svc@project.iam.gserviceaccount.com using Bearer secret-tok-123 ya29.abc-def {"private_key":"PEM_SECRET","custom_token":"CUSTOM_SECRET_999"}',
+      );
+      const secretProbe = createCachedFirestoreProbe(async () => {
+        throw secretErr;
+      });
+      assert.equal(await secretProbe(), false);
+      const secretPayload = logged[5]?.args[1] as { message: string };
+      assert.ok(!secretPayload.message.includes('svc@project.iam.gserviceaccount.com'));
+      assert.ok(!secretPayload.message.includes('secret-tok-123'));
+      assert.ok(!secretPayload.message.includes('ya29.abc-def'));
+      assert.ok(!secretPayload.message.includes('PEM_SECRET'));
+      assert.ok(!secretPayload.message.includes('CUSTOM_SECRET_999'));
+      assert.ok(secretPayload.message.length <= 300);
+
+      // 5. Enforces 2s timeout and fails closed with probe_timeout
+      const timeoutProbe = createCachedFirestoreProbe(
+        () => new Promise<void>(() => undefined),
+      );
+      const startedAt = Date.now();
+      const keepAlive = setTimeout(() => undefined, 3_000);
+      try {
+        assert.equal(await timeoutProbe(), false);
+      } finally {
+        clearTimeout(keepAlive);
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert.ok(elapsedMs >= 1_900 && elapsedMs < 4_000, `Expected ~2s timeout, got ${elapsedMs}ms`);
+      assert.deepEqual(logged[6]?.args[1], {
+        code: 'unknown',
+        name: 'Error',
+        message: 'probe_timeout',
+      });
+    } finally {
+      console.error = originalConsoleError;
+    }
   });
 });

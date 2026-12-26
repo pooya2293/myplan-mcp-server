@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FirestoreOAuthStore } from './auth/firestoreTokenStore.js';
 import { GoogleFirebaseIdentityVerifier } from './auth/googleVerifier.js';
 import { OAuthService } from './auth/oauthService.js';
@@ -26,8 +28,27 @@ import { IdempotencyStore, type IdempotencyStoreLike } from './validation/idempo
 
 const READINESS_CACHE_MS = 15_000;
 const READINESS_TIMEOUT_MS = 2_000;
+const MAX_PROBE_ERROR_MESSAGE_LENGTH = 300;
+const UNKNOWN_PROBE_ERROR_MESSAGE = 'Unknown Firestore probe error';
 
-function createCachedFirestoreProbe(
+function sanitizeProbeErrorMessage(message: string): string {
+  return message
+    .replace(
+      /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g,
+      '[redacted]',
+    )
+    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
+    .replace(/\bya29\.[A-Za-z0-9._-]+/g, '[redacted]')
+    .replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[redacted]')
+    .replace(
+      /"(?:private_key|client_secret|[A-Za-z0-9_-]*_token)"\s*:\s*"[^"]*"/gi,
+      '"[redacted]"',
+    )
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '[redacted]')
+    .slice(0, MAX_PROBE_ERROR_MESSAGE_LENGTH);
+}
+
+export function createCachedFirestoreProbe(
   probeFn: () => Promise<unknown>,
 ): () => Promise<boolean> {
   let cachedAt = 0;
@@ -56,10 +77,14 @@ function createCachedFirestoreProbe(
         ]);
         cachedResult = true;
       } catch (error: unknown) {
-        const diagnostic = error as {
-          code?: unknown;
-          name?: unknown;
-        };
+        const diagnostic =
+          typeof error === 'object' && error !== null
+            ? (error as {
+                code?: unknown;
+                name?: unknown;
+                message?: unknown;
+              })
+            : {};
 
         const errorCode =
           typeof diagnostic.code === 'string'
@@ -71,9 +96,15 @@ function createCachedFirestoreProbe(
             ? diagnostic.name
             : 'UnknownError';
 
+        const errorMessage =
+          typeof diagnostic.message === 'string'
+            ? sanitizeProbeErrorMessage(diagnostic.message)
+            : UNKNOWN_PROBE_ERROR_MESSAGE;
+
         console.error('Firestore readiness probe failed', {
           code: errorCode,
           name: errorName,
+          message: errorMessage,
         });
 
         cachedResult = false;
@@ -212,4 +243,10 @@ function bootstrap(): void {
   });
 }
 
-bootstrap();
+const isDirectExecution =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectExecution) {
+  bootstrap();
+}
