@@ -47,12 +47,35 @@ function createCachedFirestoreProbe(
         await Promise.race([
           probeFn(),
           new Promise<never>((_, reject) => {
-            timer = setTimeout(() => reject(new Error('probe_timeout')), READINESS_TIMEOUT_MS);
+            timer = setTimeout(
+              () => reject(new Error('probe_timeout')),
+              READINESS_TIMEOUT_MS,
+            );
             timer.unref();
           }),
         ]);
         cachedResult = true;
-      } catch {
+      } catch (error: unknown) {
+        const diagnostic = error as {
+          code?: unknown;
+          name?: unknown;
+        };
+
+        const errorCode =
+          typeof diagnostic.code === 'string'
+            ? diagnostic.code
+            : 'unknown';
+
+        const errorName =
+          typeof diagnostic.name === 'string'
+            ? diagnostic.name
+            : 'UnknownError';
+
+        console.error('Firestore readiness probe failed', {
+          code: errorCode,
+          name: errorName,
+        });
+
         cachedResult = false;
       } finally {
         if (timer) clearTimeout(timer);
