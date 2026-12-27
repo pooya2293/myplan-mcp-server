@@ -36,6 +36,26 @@ export interface TokenPairResponse {
   scope: string;
 }
 
+export interface RedirectUriDiagnostic {
+  protocol: 'https' | 'http' | 'other';
+  hostClass: 'chatgpt' | 'chat_openai' | 'localhost' | 'loopback' | 'other';
+  hasPort: boolean;
+  pathClass:
+    | 'root'
+    | 'connector_platform_exact'
+    | 'connector_platform_subpath'
+    | 'connector_oauth'
+    | 'aip_subpath'
+    | 'oauth_callback_exact'
+    | 'oauth_callback_subpath'
+    | 'other'
+    | 'invalid_url';
+  hasQuery: boolean;
+  hasFragment: boolean;
+  hasCredentials: boolean;
+  allowed: boolean;
+}
+
 export class OAuthService {
   private readonly seedPromise: Promise<void>;
 
@@ -267,6 +287,75 @@ export class OAuthService {
     return false;
   }
 
+  describeRedirectUriForDiagnostic(
+    uri: string,
+    allowed = this.isRedirectUriAllowed(uri),
+  ): RedirectUriDiagnostic {
+    let parsed: URL;
+    try {
+      parsed = new URL(uri);
+    } catch {
+      return {
+        protocol: 'other',
+        hostClass: 'other',
+        hasPort: false,
+        pathClass: 'invalid_url',
+        hasQuery: false,
+        hasFragment: false,
+        hasCredentials: false,
+        allowed,
+      };
+    }
+
+    const protocol: RedirectUriDiagnostic['protocol'] =
+      parsed.protocol === 'https:'
+        ? 'https'
+        : parsed.protocol === 'http:'
+          ? 'http'
+          : 'other';
+
+    const host = parsed.hostname.toLowerCase();
+    const hostClass: RedirectUriDiagnostic['hostClass'] =
+      host === 'chatgpt.com' || host.endsWith('.chatgpt.com')
+        ? 'chatgpt'
+        : host === 'chat.openai.com' || host.endsWith('.chat.openai.com')
+          ? 'chat_openai'
+          : host === 'localhost'
+            ? 'localhost'
+            : host === '127.0.0.1' || host === '::1' || host === '[::1]'
+              ? 'loopback'
+              : 'other';
+
+    const pathname = parsed.pathname;
+    const pathClass: RedirectUriDiagnostic['pathClass'] =
+      pathname === '/' || pathname === ''
+        ? 'root'
+        : pathname === '/connector_platform_oauth_redirect'
+          ? 'connector_platform_exact'
+          : pathname.startsWith('/connector_platform_oauth_redirect/')
+            ? 'connector_platform_subpath'
+            : pathname === '/connector/oauth' || pathname.startsWith('/connector/oauth/')
+              ? 'connector_oauth'
+              : pathname.startsWith('/aip/')
+                ? 'aip_subpath'
+                : pathname === '/oauth/callback'
+                  ? 'oauth_callback_exact'
+                  : pathname.startsWith('/oauth/callback/')
+                    ? 'oauth_callback_subpath'
+                    : 'other';
+
+    return {
+      protocol,
+      hostClass,
+      hasPort: parsed.port !== '',
+      pathClass,
+      hasQuery: parsed.search !== '',
+      hasFragment: parsed.hash !== '',
+      hasCredentials: parsed.username !== '' || parsed.password !== '',
+      allowed,
+    };
+  }
+
   async registerDynamicClient(input: {
     client_name?: string;
     redirect_uris: string[];
@@ -293,9 +382,17 @@ export class OAuthService {
     if (input.redirect_uris.length === 0) {
       throw new OAuthError('invalid_redirect_uri', 'At least one redirect_uri is required.');
     }
-    for (const uri of input.redirect_uris) {
+    for (let index = 0; index < input.redirect_uris.length; index += 1) {
+      const uri = input.redirect_uris[index]!;
       if (!this.isRedirectUriAllowed(uri)) {
-        throw new OAuthError('invalid_redirect_uri', `Redirect URI is not permitted: ${uri}`);
+        console.warn('OAuth dynamic client registration redirect_uri rejected', {
+          index,
+          diagnostic: this.describeRedirectUriForDiagnostic(uri, false),
+        });
+        throw new OAuthError(
+          'invalid_redirect_uri',
+          'One or more redirect URIs are not permitted.',
+        );
       }
     }
 

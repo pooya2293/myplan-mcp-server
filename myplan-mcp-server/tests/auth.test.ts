@@ -1410,4 +1410,158 @@ describe('OAuth Route Diagnostic Logging Security', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('logs safe redirect_uri diagnostic metadata with index on DCR rejection and omits full URI from error_description', async () => {
+    const config = createTestConfig();
+    const oauth = new OAuthService(config, new OAuthTokenStore(), null);
+
+    // Allowed URI remains allowed and reports safe diagnostic shape
+    const allowedUri = 'https://chatgpt.com/connector_platform_oauth_redirect/test-ok';
+    assert.equal(oauth.isRedirectUriAllowed(allowedUri), true);
+    assert.deepEqual(oauth.describeRedirectUriForDiagnostic(allowedUri), {
+      protocol: 'https',
+      hostClass: 'chatgpt',
+      hasPort: false,
+      pathClass: 'connector_platform_subpath',
+      hasQuery: false,
+      hasFragment: false,
+      hasCredentials: false,
+      allowed: true,
+    });
+
+    // Disallowed URIs remain rejected and classify accurately without leaking raw strings
+    assert.deepEqual(
+      oauth.describeRedirectUriForDiagnostic('https://user:pass@chatgpt.com:8443/connector/oauth/secret-id?k=secretval#fragsecret'),
+      {
+        protocol: 'https',
+        hostClass: 'chatgpt',
+        hasPort: true,
+        pathClass: 'connector_oauth',
+        hasQuery: true,
+        hasFragment: true,
+        hasCredentials: true,
+        allowed: false,
+      },
+    );
+    assert.deepEqual(
+      oauth.describeRedirectUriForDiagnostic('http://localhost:6274/oauth/callback'),
+      {
+        protocol: 'http',
+        hostClass: 'localhost',
+        hasPort: true,
+        pathClass: 'oauth_callback_exact',
+        hasQuery: false,
+        hasFragment: false,
+        hasCredentials: false,
+        allowed: false,
+      },
+    );
+    assert.deepEqual(
+      oauth.describeRedirectUriForDiagnostic('http://127.0.0.1:6274/oauth/callback'),
+      {
+        protocol: 'http',
+        hostClass: 'loopback',
+        hasPort: true,
+        pathClass: 'oauth_callback_exact',
+        hasQuery: false,
+        hasFragment: false,
+        hasCredentials: false,
+        allowed: false,
+      },
+    );
+    assert.deepEqual(
+      oauth.describeRedirectUriForDiagnostic('https://chat.openai.com/aip/g-secret/oauth/callback'),
+      {
+        protocol: 'https',
+        hostClass: 'chat_openai',
+        hasPort: false,
+        pathClass: 'aip_subpath',
+        hasQuery: false,
+        hasFragment: false,
+        hasCredentials: false,
+        allowed: false,
+      },
+    );
+    assert.deepEqual(
+      oauth.describeRedirectUriForDiagnostic('not-a-valid-uri-secret'),
+      {
+        protocol: 'other',
+        hostClass: 'other',
+        hasPort: false,
+        pathClass: 'invalid_url',
+        hasQuery: false,
+        hasFragment: false,
+        hasCredentials: false,
+        allowed: false,
+      },
+    );
+
+    const warnings: Array<{ message: unknown; payload: unknown }> = [];
+    const origWarn = console.warn;
+    console.warn = (message: unknown, payload: unknown) => {
+      warnings.push({ message, payload });
+    };
+
+    try {
+      const badUri =
+        'https://secret-user:secret-pass@evil-custom.example.org:9443/private/custom/path?token=QUERY_SECRET#FRAG_SECRET';
+      await assert.rejects(
+        () =>
+          oauth.registerDynamicClient({
+            redirect_uris: [allowedUri, badUri],
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof OAuthError);
+          assert.equal(err.oauthError, 'invalid_redirect_uri');
+          assert.equal(err.statusCode, 400);
+          assert.equal(err.message, 'One or more redirect URIs are not permitted.');
+          assert.ok(!err.message.includes(badUri));
+          assert.ok(!err.message.includes('evil-custom.example.org'));
+          assert.ok(!err.message.includes('secret-user'));
+          assert.ok(!err.message.includes('secret-pass'));
+          assert.ok(!err.message.includes('QUERY_SECRET'));
+          assert.ok(!err.message.includes('FRAG_SECRET'));
+          return true;
+        },
+      );
+
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0]?.message, 'OAuth dynamic client registration redirect_uri rejected');
+      assert.deepEqual(warnings[0]?.payload, {
+        index: 1,
+        diagnostic: {
+          protocol: 'https',
+          hostClass: 'other',
+          hasPort: true,
+          pathClass: 'other',
+          hasQuery: true,
+          hasFragment: true,
+          hasCredentials: true,
+          allowed: false,
+        },
+      });
+
+      const serialized = JSON.stringify(warnings);
+      for (const secret of [
+        badUri,
+        'evil-custom.example.org',
+        '/private/custom/path',
+        'secret-user',
+        'secret-pass',
+        'QUERY_SECRET',
+        'FRAG_SECRET',
+        allowedUri,
+      ]) {
+        assert.ok(!serialized.includes(secret), `Unexpected sensitive value in log: ${secret}`);
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Allowed URI still registers successfully without warnings
+    const client = await oauth.registerDynamicClient({
+      redirect_uris: [allowedUri],
+    });
+    assert.deepEqual(client.redirect_uris, [allowedUri]);
+  });
 });
