@@ -56,6 +56,26 @@ export interface RedirectUriDiagnostic {
   allowed: boolean;
 }
 
+export interface RedirectUriDiagnostic {
+  protocol: 'https' | 'http' | 'other';
+  hostClass: 'chatgpt' | 'chat_openai' | 'localhost' | 'loopback' | 'other';
+  hasPort: boolean;
+  pathClass:
+    | 'root'
+    | 'connector_platform_exact'
+    | 'connector_platform_subpath'
+    | 'connector_oauth'
+    | 'aip_subpath'
+    | 'oauth_callback_exact'
+    | 'oauth_callback_subpath'
+    | 'other'
+    | 'invalid_url';
+  hasQuery: boolean;
+  hasFragment: boolean;
+  hasCredentials: boolean;
+  allowed: boolean;
+}
+
 export class OAuthService {
   private readonly seedPromise: Promise<void>;
 
