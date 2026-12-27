@@ -1613,14 +1613,53 @@ describe('OAuth Route Diagnostic Logging Security', () => {
         },
       },
       {
+        uri: 'http://127.0.0.1:54321/callback',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback_exact',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
         uri: 'http://127.0.0.1:54321/auth/callback?code=SECRET_CODE#SECRET_FRAG',
         expected: {
           protocol: 'http',
           hostClass: 'loopback',
           hasPort: true,
-          pathClass: 'loopback_callback',
+          pathClass: 'loopback_auth_callback_exact',
           hasQuery: true,
           hasFragment: true,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/callback/subpath-secret',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback_other',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/auth/callback/',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback_other',
+          hasQuery: false,
+          hasFragment: false,
           hasCredentials: false,
           allowed: false,
         },
@@ -1631,7 +1670,20 @@ describe('OAuth Route Diagnostic Logging Security', () => {
           protocol: 'http',
           hostClass: 'loopback',
           hasPort: true,
-          pathClass: 'loopback_callback',
+          pathClass: 'loopback_callback_other',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/custom/nested/callback',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback_other',
           hasQuery: false,
           hasFragment: false,
           hasCredentials: false,
@@ -1697,14 +1749,15 @@ describe('OAuth Route Diagnostic Logging Security', () => {
       assert.deepEqual(oauth.describeRedirectUriForDiagnostic(tc.uri), tc.expected, tc.uri);
     }
 
-    // Verify DCR rejection warning omits raw URI, host, port, pathname, query, and fragment
+    // Verify DCR rejection warning omits raw URI, host, port, pathname, query, fragment, and credentials
     const warnings: Array<{ message: unknown; payload: unknown }> = [];
     const origWarn = console.warn;
     console.warn = (message: unknown, payload: unknown) => {
       warnings.push({ message, payload });
     };
     try {
-      const secretLoopback = 'http://127.0.0.1:54321/mcp/secret-callback-id/done?token=TOK_SECRET#FRAG_SECRET';
+      const secretLoopback =
+        'http://secret-user:secret-pass@127.0.0.1:54321/mcp/secret-callback-id/callback?token=TOK_SECRET#FRAG_SECRET';
       await assert.rejects(
         () => oauth.registerDynamicClient({ redirect_uris: [secretLoopback] }),
         (err: unknown) =>
@@ -1719,19 +1772,21 @@ describe('OAuth Route Diagnostic Logging Security', () => {
           protocol: 'http',
           hostClass: 'loopback',
           hasPort: true,
-          pathClass: 'loopback_multi_segment',
+          pathClass: 'loopback_callback_other',
           hasQuery: true,
           hasFragment: true,
-          hasCredentials: false,
+          hasCredentials: true,
           allowed: false,
         },
       });
       const serialized = JSON.stringify(warnings);
       for (const secret of [
         secretLoopback,
+        'secret-user',
+        'secret-pass',
         '127.0.0.1',
         '54321',
-        '/mcp/secret-callback-id/done',
+        '/mcp/secret-callback-id/callback',
         'secret-callback-id',
         'TOK_SECRET',
         'FRAG_SECRET',
@@ -1742,11 +1797,15 @@ describe('OAuth Route Diagnostic Logging Security', () => {
       console.warn = origWarn;
     }
 
-    // Non-loopback allowlist policy remains unchanged
+    // Non-loopback allowlist and classification policy remain unchanged
     assert.equal(
       oauth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect/ok'),
       true,
     );
     assert.equal(oauth.isRedirectUriAllowed('https://evil.example.org/callback'), false);
+    assert.equal(
+      oauth.describeRedirectUriForDiagnostic('https://evil.example.org/callback').pathClass,
+      'other',
+    );
   });
 });

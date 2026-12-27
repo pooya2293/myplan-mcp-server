@@ -48,7 +48,9 @@ export interface RedirectUriDiagnostic {
     | 'aip_subpath'
     | 'oauth_callback_exact'
     | 'oauth_callback_subpath'
-    | 'loopback_callback'
+    | 'loopback_callback_exact'
+    | 'loopback_auth_callback_exact'
+    | 'loopback_callback_other'
     | 'loopback_oauth'
     | 'loopback_single_segment'
     | 'loopback_multi_segment'
@@ -351,12 +353,16 @@ export class OAuthService {
     if (pathClass === 'other' && (hostClass === 'loopback' || hostClass === 'localhost')) {
       const segments = pathname.split('/').filter(Boolean);
       const lowerSegments = segments.map((s) => s.toLowerCase());
-      if (
+      if (pathname === '/callback') {
+        pathClass = 'loopback_callback_exact';
+      } else if (pathname === '/auth/callback') {
+        pathClass = 'loopback_auth_callback_exact';
+      } else if (
         lowerSegments.some(
           (s) => s === 'callback' || s.endsWith('-callback') || s.endsWith('_callback'),
         )
       ) {
-        pathClass = 'loopback_callback';
+        pathClass = 'loopback_callback_other';
       } else if (lowerSegments.some((s) => s === 'oauth' || s === 'oauth2')) {
         pathClass = 'loopback_oauth';
       } else if (segments.length === 1) {
