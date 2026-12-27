@@ -48,26 +48,10 @@ export interface RedirectUriDiagnostic {
     | 'aip_subpath'
     | 'oauth_callback_exact'
     | 'oauth_callback_subpath'
-    | 'other'
-    | 'invalid_url';
-  hasQuery: boolean;
-  hasFragment: boolean;
-  hasCredentials: boolean;
-  allowed: boolean;
-}
-
-export interface RedirectUriDiagnostic {
-  protocol: 'https' | 'http' | 'other';
-  hostClass: 'chatgpt' | 'chat_openai' | 'localhost' | 'loopback' | 'other';
-  hasPort: boolean;
-  pathClass:
-    | 'root'
-    | 'connector_platform_exact'
-    | 'connector_platform_subpath'
-    | 'connector_oauth'
-    | 'aip_subpath'
-    | 'oauth_callback_exact'
-    | 'oauth_callback_subpath'
+    | 'loopback_callback'
+    | 'loopback_oauth'
+    | 'loopback_single_segment'
+    | 'loopback_multi_segment'
     | 'other'
     | 'invalid_url';
   hasQuery: boolean;
@@ -347,7 +331,7 @@ export class OAuthService {
               : 'other';
 
     const pathname = parsed.pathname;
-    const pathClass: RedirectUriDiagnostic['pathClass'] =
+    let pathClass: RedirectUriDiagnostic['pathClass'] =
       pathname === '/' || pathname === ''
         ? 'root'
         : pathname === '/connector_platform_oauth_redirect'
@@ -363,6 +347,24 @@ export class OAuthService {
                   : pathname.startsWith('/oauth/callback/')
                     ? 'oauth_callback_subpath'
                     : 'other';
+
+    if (pathClass === 'other' && (hostClass === 'loopback' || hostClass === 'localhost')) {
+      const segments = pathname.split('/').filter(Boolean);
+      const lowerSegments = segments.map((s) => s.toLowerCase());
+      if (
+        lowerSegments.some(
+          (s) => s === 'callback' || s.endsWith('-callback') || s.endsWith('_callback'),
+        )
+      ) {
+        pathClass = 'loopback_callback';
+      } else if (lowerSegments.some((s) => s === 'oauth' || s === 'oauth2')) {
+        pathClass = 'loopback_oauth';
+      } else if (segments.length === 1) {
+        pathClass = 'loopback_single_segment';
+      } else if (segments.length > 1) {
+        pathClass = 'loopback_multi_segment';
+      }
+    }
 
     return {
       protocol,

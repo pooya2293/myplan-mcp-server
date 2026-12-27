@@ -1564,4 +1564,189 @@ describe('OAuth Route Diagnostic Logging Security', () => {
     });
     assert.deepEqual(client.redirect_uris, [allowedUri]);
   });
+
+  it('classifies loopback redirect_uri paths safely without leaking URI details or relaxing policy', async () => {
+    const config = createTestConfig();
+    const oauth = new OAuthService(config, new OAuthTokenStore(), null);
+
+    const cases: Array<{
+      uri: string;
+      expected: ReturnType<OAuthService['describeRedirectUriForDiagnostic']>;
+    }> = [
+      {
+        uri: 'http://127.0.0.1:54321/',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'root',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/custom-secret-segment',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_single_segment',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://[::1]:54321/alpha/beta-secret/gamma',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_multi_segment',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/auth/callback?code=SECRET_CODE#SECRET_FRAG',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback',
+          hasQuery: true,
+          hasFragment: true,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/oauth-callback',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_callback',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321/oauth/secret-return',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_oauth',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:54321///',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'other',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://localhost:5173/oauth2/return',
+        expected: {
+          protocol: 'http',
+          hostClass: 'localhost',
+          hasPort: true,
+          pathClass: 'loopback_oauth',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+      {
+        uri: 'http://127.0.0.1:6274/oauth/callback',
+        expected: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'oauth_callback_exact',
+          hasQuery: false,
+          hasFragment: false,
+          hasCredentials: false,
+          allowed: false,
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      assert.equal(oauth.isRedirectUriAllowed(tc.uri), false, `Expected rejected: ${tc.uri}`);
+      assert.deepEqual(oauth.describeRedirectUriForDiagnostic(tc.uri), tc.expected, tc.uri);
+    }
+
+    // Verify DCR rejection warning omits raw URI, host, port, pathname, query, and fragment
+    const warnings: Array<{ message: unknown; payload: unknown }> = [];
+    const origWarn = console.warn;
+    console.warn = (message: unknown, payload: unknown) => {
+      warnings.push({ message, payload });
+    };
+    try {
+      const secretLoopback = 'http://127.0.0.1:54321/mcp/secret-callback-id/done?token=TOK_SECRET#FRAG_SECRET';
+      await assert.rejects(
+        () => oauth.registerDynamicClient({ redirect_uris: [secretLoopback] }),
+        (err: unknown) =>
+          err instanceof OAuthError &&
+          err.oauthError === 'invalid_redirect_uri' &&
+          err.message === 'One or more redirect URIs are not permitted.',
+      );
+      assert.equal(warnings.length, 1);
+      assert.deepEqual(warnings[0]?.payload, {
+        index: 0,
+        diagnostic: {
+          protocol: 'http',
+          hostClass: 'loopback',
+          hasPort: true,
+          pathClass: 'loopback_multi_segment',
+          hasQuery: true,
+          hasFragment: true,
+          hasCredentials: false,
+          allowed: false,
+        },
+      });
+      const serialized = JSON.stringify(warnings);
+      for (const secret of [
+        secretLoopback,
+        '127.0.0.1',
+        '54321',
+        '/mcp/secret-callback-id/done',
+        'secret-callback-id',
+        'TOK_SECRET',
+        'FRAG_SECRET',
+      ]) {
+        assert.ok(!serialized.includes(secret), `Unexpected leak in log: ${secret}`);
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+
+    // Non-loopback allowlist policy remains unchanged
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect/ok'),
+      true,
+    );
+    assert.equal(oauth.isRedirectUriAllowed('https://evil.example.org/callback'), false);
+  });
 });
