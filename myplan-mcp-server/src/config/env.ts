@@ -31,6 +31,11 @@ const EnvSchema = z.object({
     .transform((v) => v === 'true'),
   /** Comma-separated exact development callback URIs permitted only when OAUTH_ENABLE_DEV_CALLBACKS=true. */
   OAUTH_DEV_REDIRECT_URIS: z.string().default('http://127.0.0.1:6274/oauth/callback'),
+  /** Temporary local-only opt-in flag to log parsed pathname of rejected loopback http callbacks. */
+  OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: z
+    .string()
+    .default('false')
+    .transform((v) => v === 'true'),
   ACCESS_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
   REFRESH_TOKEN_TTL_SECONDS: z.coerce.number().int().min(3600).max(7776000).default(2592000),
   AUTH_CODE_TTL_SECONDS: z.coerce.number().int().min(30).max(600).default(120),
@@ -67,6 +72,7 @@ export interface ServerConfig {
   oauthAllowedRedirectPrefixes: string[];
   oauthEnableDevCallbacks: boolean;
   oauthDevRedirectUris: string[];
+  oauthDiagnoseLoopbackCallback: boolean;
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
   authCodeTtlSeconds: number;
@@ -170,6 +176,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     OAUTH_ALLOWED_REDIRECT_PREFIXES: env['OAUTH_ALLOWED_REDIRECT_PREFIXES'],
     OAUTH_ENABLE_DEV_CALLBACKS: env['OAUTH_ENABLE_DEV_CALLBACKS'] ?? 'false',
     OAUTH_DEV_REDIRECT_URIS: env['OAUTH_DEV_REDIRECT_URIS'],
+    OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: env['OAUTH_DIAGNOSE_LOOPBACK_CALLBACK'] ?? 'false',
     ACCESS_TOKEN_TTL_SECONDS: env['ACCESS_TOKEN_TTL_SECONDS'],
     REFRESH_TOKEN_TTL_SECONDS: env['REFRESH_TOKEN_TTL_SECONDS'],
     AUTH_CODE_TTL_SECONDS: env['AUTH_CODE_TTL_SECONDS'],
@@ -284,6 +291,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       issues.push('OAUTH_ENABLE_DEV_CALLBACKS must be false in production.');
     }
 
+    if (parsed.OAUTH_DIAGNOSE_LOOPBACK_CALLBACK) {
+      issues.push('OAUTH_DIAGNOSE_LOOPBACK_CALLBACK must be false in production.');
+    }
+
     if (oauthAllowedRedirectUris.length === 0 && oauthAllowedRedirectPrefixes.length === 0) {
       issues.push(
         'At least one HTTPS redirect allowlist entry must be configured via OAUTH_ALLOWED_REDIRECT_URIS (or transitional OAUTH_ALLOWED_REDIRECT_PREFIXES).',
@@ -330,6 +341,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     oauthAllowedRedirectPrefixes,
     oauthEnableDevCallbacks: parsed.OAUTH_ENABLE_DEV_CALLBACKS,
     oauthDevRedirectUris,
+    oauthDiagnoseLoopbackCallback: parsed.OAUTH_DIAGNOSE_LOOPBACK_CALLBACK,
     accessTokenTtlSeconds: parsed.ACCESS_TOKEN_TTL_SECONDS,
     refreshTokenTtlSeconds: parsed.REFRESH_TOKEN_TTL_SECONDS,
     authCodeTtlSeconds: parsed.AUTH_CODE_TTL_SECONDS,

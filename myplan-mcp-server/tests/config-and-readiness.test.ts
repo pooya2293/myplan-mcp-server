@@ -188,6 +188,25 @@ describe('Stage 4 Production Config Validation & Schema Verification Consistency
         err instanceof EnvValidationError && err.message.includes('OAUTH_ENABLE_DEV_CALLBACKS'),
     );
 
+    // Temporary local loopback diagnostic forbidden in production
+    assert.throws(
+      () => loadConfig(validProdEnv({ OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: 'true' })),
+      (err: unknown) =>
+        err instanceof EnvValidationError &&
+        err.message.includes('OAUTH_DIAGNOSE_LOOPBACK_CALLBACK'),
+    );
+    assert.equal(loadConfig(validProdEnv()).oauthDiagnoseLoopbackCallback, false);
+    assert.equal(
+      loadConfig(validProdEnv({ OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: 'TRUE' }))
+        .oauthDiagnoseLoopbackCallback,
+      false,
+    );
+    assert.equal(
+      loadConfig(validProdEnv({ OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: '1' }))
+        .oauthDiagnoseLoopbackCallback,
+      false,
+    );
+
     // Wildcard CORS rejected
     assert.throws(
       () => loadConfig(validProdEnv({ ALLOWED_CORS_ORIGINS: '*' })),

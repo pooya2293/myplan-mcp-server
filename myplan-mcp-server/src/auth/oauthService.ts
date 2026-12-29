@@ -62,6 +62,14 @@ export interface RedirectUriDiagnostic {
   allowed: boolean;
 }
 
+export interface LocalLoopbackDiagnostic {
+  index: number;
+  redirectUriCount: number;
+  hostClass: 'localhost' | 'loopback';
+  pathname: string;
+  hasPort: boolean;
+}
+
 export class OAuthService {
   private readonly seedPromise: Promise<void>;
 
@@ -384,6 +392,62 @@ export class OAuthService {
     };
   }
 
+  /**
+   * Temporary local-only diagnostic to inspect the exact parsed pathname of a
+   * rejected loopback HTTP redirect_uri. Always returns null in production or
+   * when any strict safety condition fails.
+   */
+  describeLocalLoopbackDiagnostic(
+    uri: string,
+    index: number,
+    redirectUriCount: number,
+  ): LocalLoopbackDiagnostic | null {
+    if (this.config.nodeEnv === 'production' || this.config.oauthDiagnoseLoopbackCallback !== true) {
+      return null;
+    }
+    if (uri.includes('?') || uri.includes('#')) {
+      return null;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(uri);
+    } catch {
+      return null;
+    }
+
+    if (parsed.protocol !== 'http:') {
+      return null;
+    }
+    if (
+      parsed.search !== '' ||
+      parsed.hash !== '' ||
+      parsed.username !== '' ||
+      parsed.password !== ''
+    ) {
+      return null;
+    }
+
+    const host = parsed.hostname.toLowerCase();
+    const hostClass: LocalLoopbackDiagnostic['hostClass'] | null =
+      host === 'localhost'
+        ? 'localhost'
+        : host === '127.0.0.1' || host === '::1' || host === '[::1]'
+          ? 'loopback'
+          : null;
+    if (!hostClass) {
+      return null;
+    }
+
+    return {
+      index,
+      redirectUriCount,
+      hostClass,
+      pathname: parsed.pathname,
+      hasPort: parsed.port !== '',
+    };
+  }
+
   async registerDynamicClient(input: {
     client_name?: string;
     redirect_uris: string[];
@@ -417,6 +481,17 @@ export class OAuthService {
           index,
           diagnostic: this.describeRedirectUriForDiagnostic(uri, false),
         });
+        const localDiagnostic = this.describeLocalLoopbackDiagnostic(
+          uri,
+          index,
+          input.redirect_uris.length,
+        );
+        if (localDiagnostic) {
+          console.warn(
+            'TEMPORARY LOCAL OAuth loopback redirect_uri diagnostic',
+            localDiagnostic,
+          );
+        }
         throw new OAuthError(
           'invalid_redirect_uri',
           'One or more redirect URIs are not permitted.',

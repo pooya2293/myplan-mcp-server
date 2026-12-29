@@ -1808,4 +1808,159 @@ describe('OAuth Route Diagnostic Logging Security', () => {
       'other',
     );
   });
+
+  it('emits temporary local loopback pathname diagnostic only in non-production with exact opt-in and strict URI safeguards', async () => {
+    // 1. Disabled by default and for non-exact flag values
+    assert.equal(createTestConfig().oauthDiagnoseLoopbackCallback, false);
+    for (const nonExact of ['false', 'TRUE', '1', 'yes', 'true ', '']) {
+      const cfg = loadConfig({
+        NODE_ENV: 'development',
+        PORT: '8080',
+        OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: nonExact,
+      });
+      assert.equal(cfg.oauthDiagnoseLoopbackCallback, false, `Expected disabled for ${JSON.stringify(nonExact)}`);
+    }
+
+    const defaultOAuth = new OAuthService(createTestConfig(), new OAuthTokenStore(), null);
+    assert.equal(
+      defaultOAuth.describeLocalLoopbackDiagnostic('http://127.0.0.1:54321/custom/cb', 0, 1),
+      null,
+    );
+
+    // 2. Enabled in non-production ONLY when flag is strictly "true"
+    const devConfig = loadConfig({
+      NODE_ENV: 'development',
+      PORT: '8080',
+      OAUTH_ENABLE_DCR: 'true',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      OAUTH_DIAGNOSE_LOOPBACK_CALLBACK: 'true',
+    });
+    assert.equal(devConfig.oauthDiagnoseLoopbackCallback, true);
+    const devOAuth = new OAuthService(devConfig, new OAuthTokenStore(), null);
+
+    // 3. Valid loopback http URIs without query/fragment/credentials return ONLY the 5 allowed fields
+    assert.deepEqual(
+      devOAuth.describeLocalLoopbackDiagnostic('http://127.0.0.1:54321/mcp/local/callback', 1, 3),
+      {
+        index: 1,
+        redirectUriCount: 3,
+        hostClass: 'loopback',
+        pathname: '/mcp/local/callback',
+        hasPort: true,
+      },
+    );
+    assert.deepEqual(
+      devOAuth.describeLocalLoopbackDiagnostic('http://[::1]:54321/ipv6/callback', 0, 1),
+      {
+        index: 0,
+        redirectUriCount: 1,
+        hostClass: 'loopback',
+        pathname: '/ipv6/callback',
+        hasPort: true,
+      },
+    );
+    assert.deepEqual(
+      devOAuth.describeLocalLoopbackDiagnostic('http://localhost/no-port-callback', 0, 2),
+      {
+        index: 0,
+        redirectUriCount: 2,
+        hostClass: 'localhost',
+        pathname: '/no-port-callback',
+        hasPort: false,
+      },
+    );
+
+    // 4. Rejects non-loopback hosts, non-http protocols, query, fragment (incl. empty ?/#), username, password
+    const blockedUris = [
+      'https://127.0.0.1:54321/secure-loopback/callback',
+      'http://example.com:8080/non-loopback/callback',
+      'http://127.0.0.2:54321/other-loopback/callback',
+      'http://0.0.0.0:54321/wildcard/callback',
+      'http://localhost.evil.example:54321/spoof/callback',
+      'http://127.0.0.1:54321/with-query/callback?code=SECRET_CODE',
+      'http://127.0.0.1:54321/trailing-query/callback?',
+      'http://127.0.0.1:54321/with-frag/callback#SECRET_FRAG',
+      'http://127.0.0.1:54321/trailing-frag/callback#',
+      'http://user@127.0.0.1:54321/with-user/callback',
+      'http://:pass@127.0.0.1:54321/with-pass/callback',
+      'http://user:pass@127.0.0.1:54321/with-creds/callback',
+      'not-a-valid-url',
+    ];
+    for (const uri of blockedUris) {
+      assert.equal(
+        devOAuth.describeLocalLoopbackDiagnostic(uri, 0, 1),
+        null,
+        `Expected null diagnostic for: ${uri}`,
+      );
+    }
+
+    // 5. Fails closed in production even if config object is forced directly
+    const forcedProdOAuth = new OAuthService(
+      { ...devConfig, nodeEnv: 'production', oauthDiagnoseLoopbackCallback: true },
+      new OAuthTokenStore(),
+      null,
+    );
+    const warnings: Array<{ message: unknown; payload: unknown }> = [];
+    const origWarn = console.warn;
+    console.warn = (message: unknown, payload: unknown) => {
+      warnings.push({ message, payload });
+    };
+    try {
+      const prodTestUri = 'http://127.0.0.1:54321/secret-prod-callback-path';
+      assert.equal(forcedProdOAuth.describeLocalLoopbackDiagnostic(prodTestUri, 0, 1), null);
+      await assert.rejects(() =>
+        forcedProdOAuth.registerDynamicClient({ redirect_uris: [prodTestUri] }),
+      );
+      assert.equal(warnings.length, 1);
+      assert.ok(!JSON.stringify(warnings).includes('secret-prod-callback-path'));
+      assert.ok(!JSON.stringify(warnings).includes('127.0.0.1'));
+      assert.ok(!JSON.stringify(warnings).includes('54321'));
+
+      // 6. Emits exactly the 5 allowed fields in dev DCR rejection without leaking URI/host/port/client metadata
+      warnings.length = 0;
+      const allowedUri = 'https://chatgpt.com/connector_platform_oauth_redirect/ok';
+      const localTestUri = 'http://127.0.0.1:54321/exact-local-cb/step';
+      assert.equal(devOAuth.isRedirectUriAllowed(localTestUri), false);
+      await assert.rejects(
+        () =>
+          devOAuth.registerDynamicClient({
+            client_name: 'SECRET_CLIENT_NAME',
+            redirect_uris: [allowedUri, localTestUri],
+          }),
+        (err: unknown) =>
+          err instanceof OAuthError && err.oauthError === 'invalid_redirect_uri',
+      );
+      assert.equal(warnings.length, 2);
+      assert.equal(
+        warnings[1]?.message,
+        'TEMPORARY LOCAL OAuth loopback redirect_uri diagnostic',
+      );
+      assert.deepEqual(warnings[1]?.payload, {
+        index: 1,
+        redirectUriCount: 2,
+        hostClass: 'loopback',
+        pathname: '/exact-local-cb/step',
+        hasPort: true,
+      });
+      const localPayloadJson = JSON.stringify(warnings[1]?.payload);
+      assert.deepEqual(Object.keys(warnings[1]?.payload as Record<string, unknown>).sort(), [
+        'hasPort',
+        'hostClass',
+        'index',
+        'pathname',
+        'redirectUriCount',
+      ]);
+      for (const forbidden of [
+        localTestUri,
+        allowedUri,
+        '127.0.0.1',
+        '54321',
+        'SECRET_CLIENT_NAME',
+      ]) {
+        assert.ok(!localPayloadJson.includes(forbidden), `Unexpected leak: ${forbidden}`);
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+  });
 });
