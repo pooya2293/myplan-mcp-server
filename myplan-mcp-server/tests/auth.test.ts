@@ -1639,7 +1639,7 @@ describe('OAuth Route Diagnostic Logging Security', () => {
         },
       },
       {
-        uri: 'http://127.0.0.1:54321/callback/subpath-secret',
+        uri: 'http://127.0.0.1:54321/callback/subpath-secret/extra',
         expected: {
           protocol: 'http',
           hostClass: 'loopback',
@@ -1958,6 +1958,168 @@ describe('OAuth Route Diagnostic Logging Security', () => {
         'SECRET_CLIENT_NAME',
       ]) {
         assert.ok(!localPayloadJson.includes(forbidden), `Unexpected leak: ${forbidden}`);
+      }
+    } finally {
+      console.warn = origWarn;
+    }
+  });
+
+  it('allows only narrowly scoped ChatGPT Desktop dynamic loopback callbacks while preserving strict HTTPS policy', async () => {
+    const prodConfig = loadConfig({
+      NODE_ENV: 'production',
+      PORT: '8080',
+      PUBLIC_BASE_URL: 'https://myplan-mcp.example.com',
+      FIREBASE_PROJECT_ID: 'myplan-prod-project',
+      FIRESTORE_DATABASE_ID: 'myplan-db',
+      GOOGLE_OAUTH_CLIENT_ID: 'test-client.apps.googleusercontent.com',
+      GOOGLE_OAUTH_CLIENT_SECRET: 'test-secret-placeholder',
+      TOKEN_SIGNING_SECRET: '0123456789abcdef0123456789abcdef',
+      OAUTH_ENABLE_DEV_CALLBACKS: 'false',
+      OAUTH_ALLOWED_REDIRECT_URIS: 'https://chatgpt.com/connector_platform_oauth_redirect',
+      OAUTH_ALLOWED_REDIRECT_PREFIXES: 'https://chat.openai.com/aip/',
+    });
+    const oauth = new OAuthService(prodConfig, new OAuthTokenStore(), null);
+
+    // 1. Exact observed callback pattern, host variants, dynamic ports, and token boundaries
+    const minToken = 'a1B2c3D4'; // 8 chars
+    const maxToken = 'A'.repeat(128); // 128 chars
+    const allowedLoopbackUris = [
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:1/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:65535/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:8080/callback/GRddhx7LqmAu',
+      'http://localhost:49152/callback/GRddhx7LqmAu',
+      'http://[::1]:54321/callback/GRddhx7LqmAu',
+      `http://127.0.0.1:51234/callback/${minToken}`,
+      `http://127.0.0.1:51234/callback/${maxToken}`,
+      'http://127.0.0.1:51234/callback/token_with-safe_CHARS-123',
+    ];
+    for (const uri of allowedLoopbackUris) {
+      assert.equal(oauth.isRedirectUriAllowed(uri), true, `Expected allowed: ${uri}`);
+    }
+
+    // DCR accepts the observed ChatGPT Desktop callback cleanly in production config
+    const registered = await oauth.registerDynamicClient({
+      client_name: 'ChatGPT Desktop Test',
+      redirect_uris: ['http://127.0.0.1:54321/callback/GRddhx7LqmAu'],
+    });
+    assert.deepEqual(registered.redirect_uris, ['http://127.0.0.1:54321/callback/GRddhx7LqmAu']);
+
+    // 2. Existing HTTPS allowlist still works and rejects non-allowlisted HTTPS/empty delimiters
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect'),
+      true,
+    );
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://chat.openai.com/aip/g-123/oauth/callback'),
+      true,
+    );
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect?'),
+      false,
+    );
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://chatgpt.com/connector_platform_oauth_redirect#'),
+      false,
+    );
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://evil.example.org/callback/GRddhx7LqmAu'),
+      false,
+    );
+    assert.equal(
+      oauth.isRedirectUriAllowed('https://127.0.0.1:54321/callback/GRddhx7LqmAu'),
+      false,
+    );
+
+    // 3. Strictly reject invalid ports, tokens, hosts, paths, delimiters, creds, and parser tricks
+    const rejectedUris = [
+      // Missing / invalid / zero / default / out-of-range / leading-zero ports
+      'http://127.0.0.1/callback/GRddhx7LqmAu',
+      'http://localhost/callback/GRddhx7LqmAu',
+      'http://[::1]/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:0/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:80/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:65536/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:08080/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:abc/callback/GRddhx7LqmAu',
+      // Empty / short / overlong / unsafe token characters
+      'http://127.0.0.1:54321/callback/',
+      'http://127.0.0.1:54321/callback',
+      'http://127.0.0.1:54321/callback/short77',
+      `http://127.0.0.1:54321/callback/${'A'.repeat(129)}`,
+      'http://127.0.0.1:54321/callback/token.with.dots',
+      'http://127.0.0.1:54321/callback/token~tilde',
+      'http://127.0.0.1:54321/callback/token!bang',
+      'http://127.0.0.1:54321/callback/token%20space',
+      'http://127.0.0.1:54321/callback/token%2fslash',
+      'http://127.0.0.1:54321/callback/token%2edot',
+      'http://127.0.0.1:54321/callback/token%5cback',
+      'http://127.0.0.1:54321/callback/token\\back',
+      'http://127.0.0.1:54321/callback/..',
+      // Extra segments, trailing slash, duplicate slash, unapproved paths
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu/',
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu/extra',
+      'http://127.0.0.1:54321//callback/GRddhx7LqmAu',
+      'http://127.0.0.1:54321/callback//GRddhx7LqmAu',
+      'http://127.0.0.1:54321/oauth/callback',
+      'http://127.0.0.1:54321/oauth/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:54321/auth/callback/GRddhx7LqmAu',
+      'http://127.0.0.1:54321/Callback/GRddhx7LqmAu',
+      'http://127.0.0.1:54321/callback/../callback/GRddhx7LqmAu',
+      'http://localhost:6274/oauth/callback',
+      'http://127.0.0.1:6274/oauth/callback',
+      // Query strings and fragments (including empty delimiters)
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu?foo=bar',
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu?',
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu#frag',
+      'http://127.0.0.1:54321/callback/GRddhx7LqmAu#',
+      // Embedded credentials
+      'http://user@127.0.0.1:54321/callback/GRddhx7LqmAu',
+      'http://:pass@127.0.0.1:54321/callback/GRddhx7LqmAu',
+      'http://user:pass@127.0.0.1:54321/callback/GRddhx7LqmAu',
+      // Non-loopback hosts, spoofed hosts, alternate IPv4/IPv6 representations, uppercase scheme
+      'http://example.com:54321/callback/GRddhx7LqmAu',
+      'http://chatgpt.com:54321/callback/GRddhx7LqmAu',
+      'http://127.0.0.2:54321/callback/GRddhx7LqmAu',
+      'http://0.0.0.0:54321/callback/GRddhx7LqmAu',
+      'http://localhost.evil.com:54321/callback/GRddhx7LqmAu',
+      'http://sub.localhost:54321/callback/GRddhx7LqmAu',
+      'http://127.1:54321/callback/GRddhx7LqmAu',
+      'http://2130706433:54321/callback/GRddhx7LqmAu',
+      'http://[0:0:0:0:0:0:0:1]:54321/callback/GRddhx7LqmAu',
+      'HTTP://127.0.0.1:54321/callback/GRddhx7LqmAu',
+      'ftp://127.0.0.1:54321/callback/GRddhx7LqmAu',
+    ];
+    for (const uri of rejectedUris) {
+      assert.equal(oauth.isRedirectUriAllowed(uri), false, `Expected rejected: ${uri}`);
+    }
+
+    // 4. Privacy-safe diagnostic on rejected loopback variant never leaks raw URI, token, host, port, or client name
+    const warnings: Array<{ message: unknown; payload: unknown }> = [];
+    const origWarn = console.warn;
+    console.warn = (message: unknown, payload: unknown) => {
+      warnings.push({ message, payload });
+    };
+    try {
+      const rejectedVariant = 'http://127.0.0.1:54321/callback/SecretToken99/extra';
+      await assert.rejects(
+        () =>
+          oauth.registerDynamicClient({
+            client_name: 'PrivateDesktopClient',
+            redirect_uris: [rejectedVariant],
+          }),
+        (err: unknown) => err instanceof OAuthError && err.oauthError === 'invalid_redirect_uri',
+      );
+      const serialized = JSON.stringify(warnings);
+      for (const secret of [
+        rejectedVariant,
+        'SecretToken99',
+        '127.0.0.1',
+        '54321',
+        'PrivateDesktopClient',
+      ]) {
+        assert.ok(!serialized.includes(secret), `Unexpected leak in warning: ${secret}`);
       }
     } finally {
       console.warn = origWarn;

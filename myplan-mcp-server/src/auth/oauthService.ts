@@ -70,6 +70,34 @@ export interface LocalLoopbackDiagnostic {
   hasPort: boolean;
 }
 
+const STRICT_LOOPBACK_CALLBACK_URI_PATTERN =
+  /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})\/callback\/([A-Za-z0-9_-]{8,128})$/;
+
+function isAllowedLoopbackCallbackUri(uri: string, parsed: URL): boolean {
+  const match = STRICT_LOOPBACK_CALLBACK_URI_PATTERN.exec(uri);
+  if (!match) {
+    return false;
+  }
+  const [, rawHost, rawPort, token] = match;
+  if (!rawHost || !rawPort || !token) {
+    return false;
+  }
+  const portNum = Number(rawPort);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+    return false;
+  }
+  return (
+    parsed.protocol === 'http:' &&
+    parsed.hostname === rawHost &&
+    parsed.port === rawPort &&
+    parsed.pathname === `/callback/${token}` &&
+    parsed.search === '' &&
+    parsed.hash === '' &&
+    parsed.username === '' &&
+    parsed.password === ''
+  );
+}
+
 export class OAuthService {
   private readonly seedPromise: Promise<void>;
 
@@ -252,8 +280,15 @@ export class OAuthService {
       return false;
     }
 
-    // Never permit embedded credentials, query parameters, or URL fragments in redirect URIs.
-    if (parsed.username !== '' || parsed.password !== '' || parsed.search !== '' || parsed.hash !== '') {
+    // Never permit embedded credentials, query parameters, or URL fragments (including bare ? / #) in redirect URIs.
+    if (
+      uri.includes('?') ||
+      uri.includes('#') ||
+      parsed.username !== '' ||
+      parsed.password !== '' ||
+      parsed.search !== '' ||
+      parsed.hash !== ''
+    ) {
       return false;
     }
 
@@ -262,6 +297,12 @@ export class OAuthService {
       if (this.config.oauthDevRedirectUris.some((allowed) => uri === allowed)) {
         return true;
       }
+    }
+
+    // Narrowly scoped exception for ChatGPT Desktop dynamic loopback callbacks:
+    // http://(127.0.0.1|localhost|[::1]):{port}/callback/{opaque-token}
+    if (isAllowedLoopbackCallbackUri(uri, parsed)) {
+      return true;
     }
 
     // All standard redirect URIs must use HTTPS.
