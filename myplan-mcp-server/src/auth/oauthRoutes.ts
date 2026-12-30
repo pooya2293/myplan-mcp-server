@@ -44,6 +44,8 @@ const AuthorizeQuerySchema = z.object({
 
 type LoggedOAuthEndpoint = 'register' | 'authorize' | 'token';
 
+type LoggedGrantType = 'authorization_code' | 'refresh_token' | 'unsupported' | 'missing';
+
 interface OAuthDiagnosticState {
   requestId: string;
   endpoint: LoggedOAuthEndpoint;
@@ -52,6 +54,7 @@ interface OAuthDiagnosticState {
   startedAt: number;
   outcome?: 'ok' | 'rejected' | 'error';
   validationResult?: 'valid' | 'invalid';
+  grantType?: LoggedGrantType;
   errorType?: string;
   reason?: string;
 }
@@ -95,6 +98,42 @@ function getSafeRegisterReason(errorType: string): string {
   }
 }
 
+const ALLOWED_TOKEN_REASONS = new Set([
+  'ok',
+  'idempotent_retry',
+  'client_id_missing',
+  'client_not_found',
+  'client_secret_invalid',
+  'refresh_token_missing',
+  'refresh_token_not_found',
+  'refresh_token_client_mismatch',
+  'refresh_token_expired',
+  'refresh_token_reuse',
+  'account_link_revoked',
+  'firebase_check_failed',
+  'resource_mismatch',
+  'auth_code_invalid',
+  'pkce_failed',
+  'unsupported_grant_type',
+  'rate_limit_exceeded',
+  'unexpected_error',
+]);
+
+function toSafeTokenReason(value: unknown, fallbackErrorType?: string): string {
+  if (typeof value === 'string' && ALLOWED_TOKEN_REASONS.has(value)) {
+    return value;
+  }
+  if (fallbackErrorType === 'rate_limit_exceeded') return 'rate_limit_exceeded';
+  return 'unexpected_error';
+}
+
+function toSafeGrantType(raw: unknown): LoggedGrantType {
+  if (raw === 'authorization_code') return 'authorization_code';
+  if (raw === 'refresh_token') return 'refresh_token';
+  if (typeof raw === 'string' && raw.length > 0) return 'unsupported';
+  return 'missing';
+}
+
 function getOAuthDiagnostic(res: Response): OAuthDiagnosticState | undefined {
   return res.locals['oauthDiagnostic'] as OAuthDiagnosticState | undefined;
 }
@@ -102,7 +141,10 @@ function getOAuthDiagnostic(res: Response): OAuthDiagnosticState | undefined {
 function recordOAuthDiagnostic(
   res: Response,
   patch: Partial<
-    Pick<OAuthDiagnosticState, 'outcome' | 'validationResult' | 'errorType' | 'reason'>
+    Pick<
+      OAuthDiagnosticState,
+      'outcome' | 'validationResult' | 'grantType' | 'errorType' | 'reason'
+    >
   >,
 ): void {
   const state = getOAuthDiagnostic(res);
@@ -149,10 +191,13 @@ function attachOAuthDiagnostics(
       if (state.endpoint === 'authorize' && state.validationResult) {
         entry['validationResult'] = state.validationResult;
       }
+      if (state.endpoint === 'token' && state.grantType) {
+        entry['grantType'] = state.grantType;
+      }
       if (errorType) {
         entry['errorType'] = errorType;
       }
-      if (state.endpoint === 'register') {
+      if (state.endpoint === 'register' || state.endpoint === 'token') {
         const reason = state.reason ?? (status === 429 ? 'rate_limit_exceeded' : undefined);
         if (reason) {
           entry['reason'] = reason;
@@ -173,15 +218,18 @@ function attachOAuthDiagnostics(
 }
 
 function handleOAuthError(res: Response, err: unknown): void {
+  const endpoint = getOAuthDiagnostic(res)?.endpoint;
   if (err instanceof OAuthError) {
     const safeErrorType = toSafeOAuthErrorType(err.oauthError);
     recordOAuthDiagnostic(res, {
       outcome: err.statusCode >= 500 ? 'error' : 'rejected',
       errorType: safeErrorType,
       reason:
-        getOAuthDiagnostic(res)?.endpoint === 'register'
+        endpoint === 'register'
           ? getSafeRegisterReason(safeErrorType)
-          : undefined,
+          : endpoint === 'token'
+            ? toSafeTokenReason(err.diagnosticReason, safeErrorType)
+            : undefined,
     });
     res.status(err.statusCode).json({
       error: err.oauthError,
@@ -193,7 +241,7 @@ function handleOAuthError(res: Response, err: unknown): void {
     outcome: 'error',
     errorType: 'server_error',
     reason:
-      getOAuthDiagnostic(res)?.endpoint === 'register' ? 'unexpected_error' : undefined,
+      endpoint === 'register' || endpoint === 'token' ? 'unexpected_error' : undefined,
   });
   res.status(500).json({
     error: 'server_error',
@@ -593,11 +641,13 @@ export function createOAuthRouter(
       const grantType = body['grant_type'];
       const clientId = body['client_id'];
       const clientSecret = body['client_secret'];
+      recordOAuthDiagnostic(res, { grantType: toSafeGrantType(grantType) });
 
       if (!clientId) {
         recordOAuthDiagnostic(res, {
           outcome: 'rejected',
           errorType: 'invalid_request',
+          reason: 'client_id_missing',
         });
         res.status(400).json({ error: 'invalid_request', error_description: 'client_id is required.' });
         return;
@@ -609,6 +659,8 @@ export function createOAuthRouter(
             throw new OAuthError(
               'invalid_request',
               'code, redirect_uri, and code_verifier are required.',
+              400,
+              'auth_code_invalid',
             );
           }
           const pair = await oauth.exchangeAuthorizationCode({
@@ -621,29 +673,47 @@ export function createOAuthRouter(
           });
           res.setHeader('Cache-Control', 'no-store');
           res.setHeader('Pragma', 'no-cache');
-          recordOAuthDiagnostic(res, { outcome: 'ok' });
+          recordOAuthDiagnostic(res, { outcome: 'ok', reason: 'ok' });
           res.json(pair);
           return;
         }
 
         if (grantType === 'refresh_token') {
           if (!body['refresh_token']) {
-            throw new OAuthError('invalid_request', 'refresh_token is required.');
+            throw new OAuthError(
+              'invalid_request',
+              'refresh_token is required.',
+              400,
+              'refresh_token_missing',
+            );
           }
-          const pair = await oauth.rotateRefreshToken({
-            refresh_token: body['refresh_token'],
-            client_id: clientId,
-            client_secret: clientSecret,
-            resource: body['resource'],
-          });
+          let tokenOutcomeReason: 'ok' | 'idempotent_retry' = 'ok';
+          const pair = await oauth.rotateRefreshToken(
+            {
+              refresh_token: body['refresh_token'],
+              client_id: clientId,
+              client_secret: clientSecret,
+              resource: body['resource'],
+            },
+            {
+              onOutcomeReason: (reason) => {
+                tokenOutcomeReason = reason;
+              },
+            },
+          );
           res.setHeader('Cache-Control', 'no-store');
           res.setHeader('Pragma', 'no-cache');
-          recordOAuthDiagnostic(res, { outcome: 'ok' });
+          recordOAuthDiagnostic(res, { outcome: 'ok', reason: tokenOutcomeReason });
           res.json(pair);
           return;
         }
 
-        throw new OAuthError('unsupported_grant_type', 'Unsupported grant_type.');
+        throw new OAuthError(
+          'unsupported_grant_type',
+          'Unsupported grant_type.',
+          400,
+          'unsupported_grant_type',
+        );
       } catch (err) {
         handleOAuthError(res, err);
       }

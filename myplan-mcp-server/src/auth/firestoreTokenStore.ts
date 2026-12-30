@@ -1,5 +1,12 @@
 import { type Firestore } from 'firebase-admin/firestore';
-import { sha256Hex, timingSafeEqualHex, type OAuthStore } from './tokenStore.js';
+import {
+  sha256Hex,
+  timingSafeEqualHex,
+  tokenResourceMismatch,
+  type OAuthStore,
+  type RotateRefreshTokenAtomicInput,
+  type RotateRefreshTokenAtomicResult,
+} from './tokenStore.js';
 import type {
   AccessTokenRecord,
   AccountLinkRecord,
@@ -19,6 +26,8 @@ import type {
  *   - Firebase Admin SDK operates server-side only and never touches any existing
  *     Android `users/{uid}` collection or document.
  *   - Only SHA-256 hashes of secrets, codes, nonces, and tokens are stored at rest.
+ *     Short-lived (30s) idempotent refresh replacement pairs are stored only as
+ *     AES-256-GCM ciphertext bound with AAD and cleared on rotation, revocation, or expiry.
  */
 export const OAUTH_COLLECTIONS = {
   clients: 'mcp_oauth_clients',
@@ -236,7 +245,190 @@ export class FirestoreOAuthStore implements OAuthStore {
   }
 
   async markRefreshTokenRevoked(tokenHash: string): Promise<void> {
-    await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(tokenHash).update({ revoked: true });
+    await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(tokenHash).update({
+      revoked: true,
+      encryptedReplacement: null,
+      replacementExpiresAt: null,
+    });
+  }
+
+  async rotateRefreshTokenAtomic(
+    input: RotateRefreshTokenAtomicInput,
+  ): Promise<RotateRefreshTokenAtomicResult> {
+    const refreshRef = this.col(OAUTH_COLLECTIONS.refreshTokens).doc(input.tokenHash);
+    const newAccessRef = this.col(OAUTH_COLLECTIONS.accessTokens).doc(
+      input.newAccessRecord.tokenHash,
+    );
+    const newRefreshRef = this.col(OAUTH_COLLECTIONS.refreshTokens).doc(
+      input.newRefreshRecord.tokenHash,
+    );
+
+    return this.db.runTransaction(async (tx) => {
+      // Phase 1: Perform ALL reads before ANY writes (required by Firestore transactions).
+      const refreshSnap = await tx.get(refreshRef);
+      if (!refreshSnap.exists) {
+        return { status: 'not_found' };
+      }
+      const existing = refreshSnap.data() as unknown as RefreshTokenRecord;
+      if (existing.clientId !== input.clientId) {
+        return { status: 'client_mismatch' };
+      }
+
+      const linkRef = this.col(OAUTH_COLLECTIONS.accountLinks).doc(existing.linkId);
+      const linkSnap = await tx.get(linkRef);
+      const link = linkSnap.exists
+        ? (linkSnap.data() as unknown as AccountLinkRecord)
+        : undefined;
+
+      const successorRef =
+        existing.rotated && existing.replacedByRefreshHash
+          ? this.col(OAUTH_COLLECTIONS.refreshTokens).doc(existing.replacedByRefreshHash)
+          : null;
+      const successorSnap = successorRef ? await tx.get(successorRef) : null;
+      const successor =
+        successorSnap && successorSnap.exists
+          ? (successorSnap.data() as unknown as RefreshTokenRecord)
+          : undefined;
+
+      const prevRefreshRef =
+        !existing.rotated && existing.previousRefreshHash
+          ? this.col(OAUTH_COLLECTIONS.refreshTokens).doc(existing.previousRefreshHash)
+          : null;
+      const prevRefreshSnap = prevRefreshRef ? await tx.get(prevRefreshRef) : null;
+      const prevRefresh =
+        prevRefreshSnap && prevRefreshSnap.exists
+          ? (prevRefreshSnap.data() as unknown as RefreshTokenRecord)
+          : undefined;
+
+      // Phase 2: Pure validation (safe on automatic Firestore transaction retries).
+      const boundResource = existing.resource ?? link?.resource ?? input.canonicalResource;
+      if (
+        tokenResourceMismatch(boundResource, input.canonicalResource, input.requestedResource)
+      ) {
+        return { status: 'resource_mismatch' };
+      }
+      if (existing.revoked) {
+        return { status: 'revoked', familyId: existing.familyId };
+      }
+      if (existing.expiresAt <= input.now) {
+        tx.update(refreshRef, {
+          revoked: true,
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
+        return { status: 'expired' };
+      }
+      if (!link || link.revoked || link.firebaseUid !== existing.firebaseUid) {
+        return { status: 'account_link_revoked', familyId: existing.familyId };
+      }
+
+      // Phase 3: Atomic commit.
+      if (!existing.rotated) {
+        tx.update(refreshRef, {
+          rotated: true,
+          rotatedAt: input.now,
+          replacedByRefreshHash: input.newRefreshRecord.tokenHash,
+          replacedByAccessHash: input.newAccessRecord.tokenHash,
+          encryptedReplacement: input.encryptedReplacement,
+          replacementExpiresAt: input.now + input.graceWindowMs,
+        });
+
+        // Immediately invalidate previous token's encrypted replacement when R2 rotates to R3.
+        if (prevRefreshRef && prevRefresh && prevRefresh.encryptedReplacement) {
+          tx.update(prevRefreshRef, {
+            encryptedReplacement: null,
+            replacementExpiresAt: null,
+          });
+        }
+
+        tx.update(
+          linkRef,
+          stripUndefined({
+            updatedAt: input.now,
+            resource: boundResource,
+            ...(input.activeUserPatch
+              ? {
+                  email: input.activeUserPatch.email,
+                  emailVerified: input.activeUserPatch.emailVerified,
+                  displayName: input.activeUserPatch.displayName,
+                }
+              : {}),
+          }),
+        );
+
+        tx.set(
+          newAccessRef,
+          stripUndefined({
+            ...input.newAccessRecord,
+            scopes: [...input.newAccessRecord.scopes],
+          }),
+        );
+        tx.set(
+          newRefreshRef,
+          stripUndefined({
+            ...input.newRefreshRecord,
+            previousRefreshHash: existing.tokenHash,
+            scopes: [...input.newRefreshRecord.scopes],
+          }),
+        );
+
+        return { status: 'rotated', familyId: link.familyId, linkId: link.linkId };
+      }
+
+      // Already rotated: allow idempotent return ONLY within grace window while successor is unused.
+      const withinGrace =
+        typeof existing.rotatedAt === 'number' &&
+        input.graceWindowMs > 0 &&
+        input.now >= existing.rotatedAt - 5_000 &&
+        input.now - existing.rotatedAt <= input.graceWindowMs &&
+        typeof existing.replacementExpiresAt === 'number' &&
+        existing.replacementExpiresAt > input.now;
+      const successorValid = Boolean(
+        successor &&
+          !successor.rotated &&
+          !successor.revoked &&
+          successor.expiresAt > input.now &&
+          successor.familyId === existing.familyId &&
+          successor.clientId === input.clientId,
+      );
+      const hasCiphertext =
+        typeof existing.encryptedReplacement === 'string' &&
+        existing.encryptedReplacement.length > 0;
+
+      if (withinGrace && successorValid && hasCiphertext) {
+        return {
+          status: 'idempotent_retry',
+          familyId: existing.familyId,
+          linkId: existing.linkId,
+          clientId: existing.clientId,
+          tokenHash: existing.tokenHash,
+          resource: boundResource,
+          encryptedReplacement: existing.encryptedReplacement!,
+        };
+      }
+
+      // Genuine replay detected: atomically revoke account link so all family tokens fail immediately.
+      tx.update(linkRef, {
+        revoked: true,
+        revokedAt: input.now,
+        revokedReason: 'refresh_token_reuse',
+        updatedAt: input.now,
+      });
+      tx.update(refreshRef, {
+        revoked: true,
+        encryptedReplacement: null,
+        replacementExpiresAt: null,
+      });
+      if (successorRef && successor) {
+        tx.update(successorRef, {
+          revoked: true,
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
+      }
+
+      return { status: 'reuse_detected', familyId: existing.familyId, linkId: existing.linkId };
+    });
   }
 
   async revokeFamily(familyId: string, reason = 'revoked'): Promise<number> {
@@ -275,8 +467,17 @@ export class FirestoreOAuthStore implements OAuthStore {
     for (const doc of refreshSnap.docs) {
       const data = doc.data() as unknown as RefreshTokenRecord | undefined;
       if (data && !data.revoked) {
-        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({ revoked: true });
+        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({
+          revoked: true,
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
         count += 1;
+      } else if (data && data.encryptedReplacement) {
+        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
       }
     }
 
@@ -336,8 +537,17 @@ export class FirestoreOAuthStore implements OAuthStore {
     for (const doc of refreshSnap.docs) {
       const data = doc.data() as unknown as RefreshTokenRecord | undefined;
       if (data && !data.revoked) {
-        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({ revoked: true });
+        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({
+          revoked: true,
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
         count += 1;
+      } else if (data && data.encryptedReplacement) {
+        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
       }
     }
 
@@ -356,6 +566,20 @@ export class FirestoreOAuthStore implements OAuthStore {
       const snap = await this.col(colName).where('expiresAt', '<=', now).get();
       for (const doc of snap.docs) {
         await this.col(colName).doc(doc.id).delete();
+      }
+    }
+
+    // Clear encrypted idempotent replacement payloads after their 30s grace window expires.
+    const expiredReplacements = await this.col(OAUTH_COLLECTIONS.refreshTokens)
+      .where('replacementExpiresAt', '<=', now)
+      .get();
+    for (const doc of expiredReplacements.docs) {
+      const data = doc.data() as unknown as RefreshTokenRecord | undefined;
+      if (data && (data.encryptedReplacement || typeof data.replacementExpiresAt === 'number')) {
+        await this.col(OAUTH_COLLECTIONS.refreshTokens).doc(doc.id).update({
+          encryptedReplacement: null,
+          replacementExpiresAt: null,
+        });
       }
     }
   }

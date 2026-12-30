@@ -21,7 +21,14 @@ import {
   IdentityVerificationError,
 } from '../src/auth/googleVerifier.js';
 import { createOAuthRouter } from '../src/auth/oauthRoutes.js';
-import { OAuthError, OAuthService } from '../src/auth/oauthService.js';
+import {
+  OAuthError,
+  OAuthService,
+  REFRESH_ROTATION_GRACE_MS,
+  decryptReplacementTokenPair,
+  deriveRefreshEncryptionKey,
+  encryptReplacementTokenPair,
+} from '../src/auth/oauthService.js';
 import {
   FirestoreRateLimitStore,
   InMemoryRateLimitStore,
@@ -53,7 +60,22 @@ function createTestOAuth() {
 
 class FakePersistentFirestore implements OAuthFirestoreLike {
   public readonly docs = new Map<string, Record<string, unknown>>();
+  public readonly versions = new Map<string, number>();
   public readonly collectionsAccessed = new Set<string>();
+  public transactionAttempts = 0;
+  public transactionRetries = 0;
+  public beforeCommitHook:
+    | ((attempt: number, reads: Set<string>) => Promise<void> | void)
+    | null = null;
+  public nextTransactionError: Error | null = null;
+
+  private bumpVersion(path: string): void {
+    this.versions.set(path, (this.versions.get(path) ?? 0) + 1);
+  }
+
+  private getVersion(path: string): number {
+    return this.versions.get(path) ?? 0;
+  }
 
   private snapshot(path: string, id: string): OAuthDocSnapshotLike {
     const data = this.docs.get(path);
@@ -66,22 +88,29 @@ class FakePersistentFirestore implements OAuthFirestoreLike {
 
   private docRef(colName: string, id: string): OAuthDocRefLike {
     const path = `${colName}/${id}`;
-    return {
+    const ref: OAuthDocRefLike = {
       id,
       get: async () => this.snapshot(path, id),
       set: async (data: Record<string, unknown>) => {
         this.docs.set(path, structuredClone(data));
+        this.bumpVersion(path);
       },
       update: async (data: Record<string, unknown>) => {
         const current = this.docs.get(path);
         if (!current) throw new Error(`Missing document at ${path}`);
         this.docs.set(path, { ...current, ...structuredClone(data) });
+        this.bumpVersion(path);
       },
       delete: async () => {
         this.docs.delete(path);
+        this.bumpVersion(path);
       },
     };
+    this.refPaths.set(ref, path);
+    return ref;
   }
+
+  private readonly refPaths = new WeakMap<OAuthDocRefLike, string>();
 
   private buildQuery(
     colName: string,
@@ -119,22 +148,72 @@ class FakePersistentFirestore implements OAuthFirestoreLike {
   }
 
   async runTransaction<T>(fn: (tx: OAuthTransactionLike) => Promise<T>): Promise<T> {
-    const ops: Array<() => Promise<unknown>> = [];
-    const tx: OAuthTransactionLike = {
-      get: (ref) => ref.get(),
-      set: (ref, data) => {
-        ops.push(() => ref.set(data));
-      },
-      update: (ref, data) => {
-        ops.push(() => ref.update(data));
-      },
-      delete: (ref) => {
-        ops.push(() => ref.delete());
-      },
-    };
-    const result = await fn(tx);
-    for (const op of ops) await op();
-    return result;
+    if (this.nextTransactionError) {
+      const err = this.nextTransactionError;
+      this.nextTransactionError = null;
+      throw err;
+    }
+
+    const maxAttempts = 5;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      this.transactionAttempts += 1;
+      if (attempt > 1) this.transactionRetries += 1;
+
+      const readVersions = new Map<string, number>();
+      const ops: Array<() => Promise<unknown>> = [];
+      let wrote = false;
+
+      const tx: OAuthTransactionLike = {
+        get: async (ref) => {
+          if (wrote) {
+            throw new Error('Firestore transactions require all reads to be executed before all writes.');
+          }
+          const path = this.refPaths.get(ref);
+          if (path && !readVersions.has(path)) {
+            readVersions.set(path, this.getVersion(path));
+          }
+          return ref.get();
+        },
+        set: (ref, data) => {
+          wrote = true;
+          ops.push(() => ref.set(data));
+        },
+        update: (ref, data) => {
+          wrote = true;
+          ops.push(() => ref.update(data));
+        },
+        delete: (ref) => {
+          wrote = true;
+          ops.push(() => ref.delete());
+        },
+      };
+
+      const result = await fn(tx);
+
+      if (this.beforeCommitHook) {
+        await this.beforeCommitHook(this.transactionAttempts, new Set(readVersions.keys()));
+      }
+
+      let conflicted = false;
+      for (const [path, expectedVersion] of readVersions.entries()) {
+        if (this.getVersion(path) !== expectedVersion) {
+          conflicted = true;
+          break;
+        }
+      }
+
+      if (conflicted) {
+        if (attempt === maxAttempts) {
+          throw new Error('ABORTED: Transaction exceeded max contention retries.');
+        }
+        continue;
+      }
+
+      for (const op of ops) await op();
+      return result;
+    }
+
+    throw new Error('ABORTED: Transaction failed.');
   }
 }
 
@@ -391,20 +470,38 @@ describe('OAuth 2.1 Authentication & Token Lifecycle', () => {
       code_verifier: verifier,
     });
 
-    const pair2 = await oauth.rotateRefreshToken({
-      refresh_token: pair1.refresh_token,
-      client_id: client.client_id,
-    });
+    const t0 = Date.now();
+    const pair2 = await oauth.rotateRefreshToken(
+      {
+        refresh_token: pair1.refresh_token,
+        client_id: client.client_id,
+      },
+      { now: t0 },
+    );
 
     assert.notEqual(pair1.refresh_token, pair2.refresh_token);
     assert.ok(await oauth.validateAccessToken(pair2.access_token));
 
-    // Presenting already-rotated refresh token must trigger family + link revocation
-    await assert.rejects(() =>
-      oauth.rotateRefreshToken({
+    // Retry within 30s grace window returns the exact same token pair idempotently
+    const retryPair2 = await oauth.rotateRefreshToken(
+      {
         refresh_token: pair1.refresh_token,
         client_id: client.client_id,
-      }),
+      },
+      { now: t0 + 10_000 },
+    );
+    assert.deepEqual(retryPair2, pair2);
+    assert.ok(await oauth.validateAccessToken(pair2.access_token));
+
+    // Presenting already-rotated refresh token AFTER the grace window must trigger family + link revocation
+    await assert.rejects(() =>
+      oauth.rotateRefreshToken(
+        {
+          refresh_token: pair1.refresh_token,
+          client_id: client.client_id,
+        },
+        { now: t0 + REFRESH_ROTATION_GRACE_MS + 1 },
+      ),
     );
     assert.equal(await oauth.validateAccessToken(pair2.access_token), null);
   });
@@ -2123,6 +2220,587 @@ describe('OAuth Route Diagnostic Logging Security', () => {
       }
     } finally {
       console.warn = origWarn;
+    }
+  });
+});
+
+describe('Phase 2 Atomic Idempotent Refresh Token Rotation (Option A)', () => {
+  async function issueInitialPair(
+    oauth: OAuthService,
+    firebaseUid = 'uid-phase2',
+    email = 'phase2@example.com',
+  ) {
+    const client = await oauth.registerDynamicClient({
+      client_name: 'Phase2 Client',
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/p2'],
+    });
+    const pkceVerifier = crypto.randomBytes(32).toString('base64url');
+    const code = await oauth.issueAuthorizationCode({
+      clientId: client.client_id,
+      redirectUri: client.redirect_uris[0]!,
+      codeChallenge: computePkceS256Challenge(pkceVerifier),
+      scopes: ['myplan:read', 'myplan:write'],
+      firebaseUid,
+      email,
+      emailVerified: true,
+      displayName: 'Phase Two',
+    });
+    const pair1 = await oauth.exchangeAuthorizationCode({
+      code,
+      client_id: client.client_id,
+      redirect_uri: client.redirect_uris[0]!,
+      code_verifier: pkceVerifier,
+    });
+    return { client, pair1 };
+  }
+
+  it('encrypts/decrypts replacement token pairs with HKDF-derived AES-256-GCM key and enforces AAD & auth-tag verification', () => {
+    const key1 = deriveRefreshEncryptionKey('secret-value-aaaaaaaaaaaaaaaaaaaa');
+    const key2 = deriveRefreshEncryptionKey('secret-value-bbbbbbbbbbbbbbbbbbbb');
+    assert.equal(key1.length, 32);
+    assert.ok(!key1.equals(key2));
+
+    const pair = {
+      access_token: 'mpa_raw_access_should_be_encrypted',
+      token_type: 'Bearer' as const,
+      expires_in: 900,
+      refresh_token: 'mpr_raw_refresh_should_be_encrypted',
+      scope: 'myplan:read myplan:write',
+    };
+    const binding = {
+      tokenHash: 'hash_r1_abc',
+      familyId: 'fam_123',
+      clientId: 'mcp_client_xyz',
+    };
+
+    const encrypted = encryptReplacementTokenPair(pair, binding, key1);
+    assert.ok(encrypted.startsWith('v1.'));
+    assert.ok(!encrypted.includes(pair.access_token));
+    assert.ok(!encrypted.includes(pair.refresh_token));
+
+    // Exact match decrypts cleanly
+    assert.deepEqual(decryptReplacementTokenPair(encrypted, binding, key1), pair);
+
+    // Wrong key fails
+    assert.equal(decryptReplacementTokenPair(encrypted, binding, key2), null);
+
+    // Wrong AAD binding fails
+    assert.equal(
+      decryptReplacementTokenPair(encrypted, { ...binding, tokenHash: 'hash_other' }, key1),
+      null,
+    );
+    assert.equal(
+      decryptReplacementTokenPair(encrypted, { ...binding, familyId: 'fam_other' }, key1),
+      null,
+    );
+    assert.equal(
+      decryptReplacementTokenPair(encrypted, { ...binding, clientId: 'mcp_client_other' }, key1),
+      null,
+    );
+
+    // Tampered auth tag or ciphertext fails
+    const parts = encrypted.split('.');
+    const tamperedTag = Buffer.from(parts[2]!, 'base64url');
+    tamperedTag[0] = (tamperedTag[0] ?? 0) ^ 0xff;
+    assert.equal(
+      decryptReplacementTokenPair(
+        [parts[0], parts[1], tamperedTag.toString('base64url'), parts[3]].join('.'),
+        binding,
+        key1,
+      ),
+      null,
+    );
+    const tamperedCt = Buffer.from(parts[3]!, 'base64url');
+    tamperedCt[0] = (tamperedCt[0] ?? 0) ^ 0xff;
+    assert.equal(
+      decryptReplacementTokenPair(
+        [parts[0], parts[1], parts[2], tamperedCt.toString('base64url')].join('.'),
+        binding,
+        key1,
+      ),
+      null,
+    );
+  });
+
+  it('handles normal rotation, network retries inside 30s grace window, contention retries, and zero raw tokens in Firestore', async () => {
+    const config = createTestConfig();
+    const db = new FakePersistentFirestore();
+    const fakeFirebase = createFakeFirebaseAuth([
+      { uid: 'uid-phase2', email: 'phase2@example.com', displayName: 'Phase Two' },
+    ]);
+    const verifier = new GoogleFirebaseIdentityVerifier(config, fakeFirebase.auth);
+    const store = new FirestoreOAuthStore(db);
+    const oauth = new OAuthService(config, store, verifier);
+
+    const { client, pair1 } = await issueInitialPair(oauth);
+    const t0 = Date.now();
+
+    // Inject a single real optimistic-concurrency conflict on the first transaction attempt
+    let injected = false;
+    db.beforeCommitHook = async (_attempt, reads) => {
+      if (!injected) {
+        injected = true;
+        const firstRead = [...reads][0];
+        if (firstRead) {
+          // Bump version concurrently to force Firestore transaction retry
+          db.versions.set(firstRead, (db.versions.get(firstRead) ?? 0) + 1);
+        }
+      }
+    };
+
+    const reasons: string[] = [];
+    const pair2 = await oauth.rotateRefreshToken(
+      { refresh_token: pair1.refresh_token, client_id: client.client_id },
+      { now: t0, onOutcomeReason: (r) => reasons.push(r) },
+    );
+    db.beforeCommitHook = null;
+
+    assert.ok(db.transactionRetries >= 1, 'Expected Firestore transaction retry on contention');
+    assert.deepEqual(reasons, ['ok']);
+    assert.notEqual(pair2.refresh_token, pair1.refresh_token);
+    assert.ok(await oauth.validateAccessToken(pair2.access_token));
+
+    // Confirm zero plaintext access/refresh tokens exist anywhere in Firestore
+    const serializedBeforeExpiry = JSON.stringify([...db.docs.entries()]);
+    assert.ok(!serializedBeforeExpiry.includes(pair1.access_token));
+    assert.ok(!serializedBeforeExpiry.includes(pair1.refresh_token));
+    assert.ok(!serializedBeforeExpiry.includes(pair2.access_token));
+    assert.ok(!serializedBeforeExpiry.includes(pair2.refresh_token));
+
+    // Network retry within 30-second grace window returns the EXACT same pair2
+    const retryPair = await oauth.rotateRefreshToken(
+      { refresh_token: pair1.refresh_token, client_id: client.client_id },
+      { now: t0 + 15_000, onOutcomeReason: (r) => reasons.push(r) },
+    );
+    assert.deepEqual(retryPair, pair2);
+    assert.deepEqual(reasons, ['ok', 'idempotent_retry']);
+    assert.ok(await oauth.validateAccessToken(pair2.access_token));
+
+    // After grace window expires, purgeExpired clears encrypted replacement ciphertext
+    await store.purgeExpired(t0 + REFRESH_ROTATION_GRACE_MS + 1);
+    const r1Doc = [...db.docs.entries()].find(([k]) =>
+      k.startsWith(`${OAUTH_COLLECTIONS.refreshTokens}/`),
+    )?.[1];
+    assert.ok(r1Doc);
+    for (const [k, v] of db.docs.entries()) {
+      if (k.startsWith(`${OAUTH_COLLECTIONS.refreshTokens}/`) && v['rotated'] === true) {
+        assert.equal(v['encryptedReplacement'], null);
+        assert.equal(v['replacementExpiresAt'], null);
+      }
+    }
+  });
+
+  it('converges two concurrent refresh requests with the same token to the exact same replacement pair without revoking the family', async () => {
+    const config = createTestConfig();
+    const db = new FakePersistentFirestore();
+    const fakeFirebase = createFakeFirebaseAuth([
+      { uid: 'uid-phase2', email: 'phase2@example.com', displayName: 'Phase Two' },
+    ]);
+    const verifier = new GoogleFirebaseIdentityVerifier(config, fakeFirebase.auth);
+    const oauth = new OAuthService(config, new FirestoreOAuthStore(db), verifier);
+
+    const { client, pair1 } = await issueInitialPair(oauth);
+    const now = Date.now();
+    const reasons: string[] = [];
+
+    const [resA, resB] = await Promise.all([
+      oauth.rotateRefreshToken(
+        { refresh_token: pair1.refresh_token, client_id: client.client_id },
+        { now, onOutcomeReason: (r) => reasons.push(r) },
+      ),
+      oauth.rotateRefreshToken(
+        { refresh_token: pair1.refresh_token, client_id: client.client_id },
+        { now, onOutcomeReason: (r) => reasons.push(r) },
+      ),
+    ]);
+
+    assert.deepEqual(resA, resB);
+    assert.deepEqual(reasons.sort(), ['idempotent_retry', 'ok']);
+    assert.ok(await oauth.validateAccessToken(resA.access_token));
+
+    // Only one replacement refresh token was committed for R1
+    const unrotatedRefreshDocs = [...db.docs.entries()].filter(
+      ([k, v]) => k.startsWith(`${OAUTH_COLLECTIONS.refreshTokens}/`) && v['rotated'] === false,
+    );
+    assert.equal(unrotatedRefreshDocs.length, 1);
+  });
+
+  it('detects genuine replay after grace window, after R2->R3 rotation (even inside grace), and after revocation', async () => {
+    const config = createTestConfig();
+
+    // Case A: Replay after grace window expires
+    {
+      const db = new FakePersistentFirestore();
+      const oauth = new OAuthService(config, new FirestoreOAuthStore(db), null);
+      const { client, pair1 } = await issueInitialPair(oauth);
+      const t0 = Date.now();
+      const pair2 = await oauth.rotateRefreshToken(
+        { refresh_token: pair1.refresh_token, client_id: client.client_id },
+        { now: t0 },
+      );
+
+      await assert.rejects(
+        () =>
+          oauth.rotateRefreshToken(
+            { refresh_token: pair1.refresh_token, client_id: client.client_id },
+            { now: t0 + REFRESH_ROTATION_GRACE_MS + 1 },
+          ),
+        (err: unknown) =>
+          err instanceof OAuthError &&
+          err.statusCode === 401 &&
+          err.diagnosticReason === 'refresh_token_reuse',
+      );
+      assert.equal(await oauth.validateAccessToken(pair2.access_token), null);
+    }
+
+    // Case B: Replay of R1 EVEN INSIDE 30s grace window once R2 has already rotated to R3
+    {
+      const db = new FakePersistentFirestore();
+      const oauth = new OAuthService(config, new FirestoreOAuthStore(db), null);
+      const { client, pair1 } = await issueInitialPair(oauth);
+      const t0 = Date.now();
+      const pair2 = await oauth.rotateRefreshToken(
+        { refresh_token: pair1.refresh_token, client_id: client.client_id },
+        { now: t0 },
+      );
+      const pair3 = await oauth.rotateRefreshToken(
+        { refresh_token: pair2.refresh_token, client_id: client.client_id },
+        { now: t0 + 5_000 },
+      );
+
+      // R1 encryptedReplacement must already be cleared when R2 rotated to R3
+      for (const [k, v] of db.docs.entries()) {
+        if (k.startsWith(`${OAUTH_COLLECTIONS.refreshTokens}/`) && v['previousRefreshHash'] === undefined) {
+          assert.equal(v['encryptedReplacement'], null);
+          assert.equal(v['replacementExpiresAt'], null);
+        }
+      }
+
+      await assert.rejects(
+        () =>
+          oauth.rotateRefreshToken(
+            { refresh_token: pair1.refresh_token, client_id: client.client_id },
+            { now: t0 + 6_000 },
+          ),
+        (err: unknown) =>
+          err instanceof OAuthError &&
+          err.statusCode === 401 &&
+          err.diagnosticReason === 'refresh_token_reuse',
+      );
+      assert.equal(await oauth.validateAccessToken(pair3.access_token), null);
+      assert.equal(await oauth.validateAccessToken(pair2.access_token), null);
+    }
+
+    // Case C: Replay after explicit revocation
+    {
+      const db = new FakePersistentFirestore();
+      const oauth = new OAuthService(config, new FirestoreOAuthStore(db), null);
+      const { client, pair1 } = await issueInitialPair(oauth);
+      const t0 = Date.now();
+      const pair2 = await oauth.rotateRefreshToken(
+        { refresh_token: pair1.refresh_token, client_id: client.client_id },
+        { now: t0 },
+      );
+      await oauth.revoke(pair2.refresh_token);
+
+      await assert.rejects(
+        () =>
+          oauth.rotateRefreshToken(
+            { refresh_token: pair1.refresh_token, client_id: client.client_id },
+            { now: t0 + 5_000 },
+          ),
+        (err: unknown) =>
+          err instanceof OAuthError &&
+          err.statusCode === 401 &&
+          err.diagnosticReason === 'refresh_token_reuse',
+      );
+      assert.equal(await oauth.validateAccessToken(pair2.access_token), null);
+    }
+  });
+
+  it('rejects invalid client_id and mismatched resource without revoking the legitimate token family', async () => {
+    const config = createTestConfig();
+    const db = new FakePersistentFirestore();
+    const oauth = new OAuthService(config, new FirestoreOAuthStore(db), null);
+    const { client, pair1 } = await issueInitialPair(oauth);
+    const attackerClient = await oauth.registerDynamicClient({
+      client_name: 'Other Client',
+      redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/other'],
+    });
+    const t0 = Date.now();
+
+    // Rotate once so R1 is in grace window
+    const pair2 = await oauth.rotateRefreshToken(
+      { refresh_token: pair1.refresh_token, client_id: client.client_id },
+      { now: t0 },
+    );
+
+    // Wrong client ID must NOT revoke pair2 or R1's family
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken(
+          { refresh_token: pair1.refresh_token, client_id: attackerClient.client_id },
+          { now: t0 + 5_000 },
+        ),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.diagnosticReason === 'refresh_token_client_mismatch',
+    );
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken(
+          { refresh_token: pair2.refresh_token, client_id: 'unknown_client_id' },
+          { now: t0 + 5_000 },
+        ),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.statusCode === 401 &&
+        err.diagnosticReason === 'client_not_found',
+    );
+
+    // Mismatched resource must NOT revoke pair2
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken(
+          {
+            refresh_token: pair2.refresh_token,
+            client_id: client.client_id,
+            resource: 'https://other.example.test/mcp',
+          },
+          { now: t0 + 5_000 },
+        ),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.oauthError === 'invalid_target' &&
+        err.diagnosticReason === 'resource_mismatch',
+    );
+
+    // Legitimate user's access token and refresh token remain completely valid
+    assert.ok(await oauth.validateAccessToken(pair2.access_token));
+    const pair3 = await oauth.rotateRefreshToken(
+      { refresh_token: pair2.refresh_token, client_id: client.client_id },
+      { now: t0 + 6_000 },
+    );
+    assert.ok(await oauth.validateAccessToken(pair3.access_token));
+  });
+
+  it('preserves account link on temporary Firebase Auth and Firestore transaction failures', async () => {
+    const config = createTestConfig();
+    const db = new FakePersistentFirestore();
+    let failFirebaseTemporarily = false;
+    const baseAuth = createFakeFirebaseAuth([
+      { uid: 'uid-phase2', email: 'phase2@example.com', displayName: 'Phase Two' },
+    ]).auth;
+    const flakyAuth = {
+      ...baseAuth,
+      getUser: async (uid: string) => {
+        if (failFirebaseTemporarily) {
+          throw new Error('ECONNRESET temporary firebase network error');
+        }
+        return baseAuth.getUser(uid);
+      },
+    } as unknown as Auth;
+
+    const oauth = new OAuthService(
+      config,
+      new FirestoreOAuthStore(db),
+      new GoogleFirebaseIdentityVerifier(config, flakyAuth),
+    );
+    const { client, pair1 } = await issueInitialPair(oauth);
+    const t0 = Date.now();
+
+    // 1. Temporary Firebase Auth failure -> 503 retryable, link & R1 NOT revoked
+    failFirebaseTemporarily = true;
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken(
+          { refresh_token: pair1.refresh_token, client_id: client.client_id },
+          { now: t0 },
+        ),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.statusCode === 503 &&
+        err.diagnosticReason === 'firebase_check_failed',
+    );
+    assert.ok(await oauth.validateAccessToken(pair1.access_token));
+
+    // 2. Temporary Firestore transaction failure -> 503 retryable, link & R1 NOT revoked
+    failFirebaseTemporarily = false;
+    db.nextTransactionError = new Error('UNAVAILABLE transient firestore error');
+    await assert.rejects(
+      () =>
+        oauth.rotateRefreshToken(
+          { refresh_token: pair1.refresh_token, client_id: client.client_id },
+          { now: t0 + 1_000 },
+        ),
+      (err: unknown) =>
+        err instanceof OAuthError &&
+        err.statusCode === 503 &&
+        err.diagnosticReason === 'unexpected_error',
+    );
+    assert.ok(await oauth.validateAccessToken(pair1.access_token));
+
+    // 3. Once transient issues recover, R1 rotates cleanly
+    const pair2 = await oauth.rotateRefreshToken(
+      { refresh_token: pair1.refresh_token, client_id: client.client_id },
+      { now: t0 + 2_000 },
+    );
+    assert.ok(await oauth.validateAccessToken(pair2.access_token));
+  });
+
+  it('logs only allowlisted grantType/reason/outcome/durationMs for POST /oauth/token without leaking sensitive values', async () => {
+    const config = createTestConfig();
+    const db = new FakePersistentFirestore();
+    const oauth = new OAuthService(config, new FirestoreOAuthStore(db), null);
+    const app = express();
+    app.use(express.json());
+    app.use(express.urlencoded({ extended: false }));
+    app.use(cookieParser());
+    app.use(createOAuthRouter(oauth, config));
+
+    const server = await new Promise<Server>((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string');
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    const logs: Array<{ level: string; message: unknown; payload?: unknown }> = [];
+    const origInfo = console.info;
+    const origWarn = console.warn;
+    const origError = console.error;
+    console.info = (message: unknown, payload?: unknown) => logs.push({ level: 'info', message, payload });
+    console.warn = (message: unknown, payload?: unknown) => logs.push({ level: 'warn', message, payload });
+    console.error = (message: unknown, payload?: unknown) => logs.push({ level: 'error', message, payload });
+
+    try {
+      const client = await oauth.registerDynamicClient({
+        client_name: 'DiagClient',
+        redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect/diag'],
+      });
+      const pkceVerifier = crypto.randomBytes(32).toString('base64url');
+      const authCode = await oauth.issueAuthorizationCode({
+        clientId: client.client_id,
+        redirectUri: client.redirect_uris[0]!,
+        codeChallenge: computePkceS256Challenge(pkceVerifier),
+        scopes: ['myplan:read'],
+        firebaseUid: 'uid-secret-diag-123',
+        email: 'secret-diag@example.com',
+        emailVerified: true,
+        displayName: 'Secret User',
+      });
+
+      // authorization_code exchange
+      const codeResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          Authorization: 'Bearer SUPER_SECRET_AUTH_HEADER',
+        },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: client.client_id,
+          code: authCode,
+          redirect_uri: client.redirect_uris[0]!,
+          code_verifier: pkceVerifier,
+        }),
+      });
+      assert.equal(codeResp.status, 200);
+      const pair1 = (await codeResp.json()) as { access_token: string; refresh_token: string };
+
+      // refresh_token ok
+      const refreshResp1 = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: client.client_id,
+          refresh_token: pair1.refresh_token,
+        }),
+      });
+      assert.equal(refreshResp1.status, 200);
+      const pair2 = (await refreshResp1.json()) as { access_token: string; refresh_token: string };
+
+      // refresh_token idempotent_retry inside 30s grace window
+      const refreshResp2 = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: client.client_id,
+          refresh_token: pair1.refresh_token,
+        }),
+      });
+      assert.equal(refreshResp2.status, 200);
+      assert.deepEqual(await refreshResp2.json(), pair2);
+
+      // Missing client_id
+      const missingClientResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          refresh_token: pair2.refresh_token,
+        }),
+      });
+      assert.equal(missingClientResp.status, 400);
+
+      // Unknown refresh token
+      const unknownTokenResp = await fetch(`${baseUrl}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: client.client_id,
+          refresh_token: 'mpr_unknown_secret_value_12345',
+        }),
+      });
+      assert.equal(unknownTokenResp.status, 400);
+
+      const completedTokenLogs = logs
+        .filter((l) => l.message === 'OAuth request completed')
+        .map((l) => l.payload as Record<string, unknown>)
+        .filter((p) => p?.['path'] === '/oauth/token');
+
+      assert.deepEqual(
+        completedTokenLogs.map((p) => ({
+          grantType: p['grantType'],
+          outcome: p['outcome'],
+          reason: p['reason'],
+        })),
+        [
+          { grantType: 'authorization_code', outcome: 'ok', reason: 'ok' },
+          { grantType: 'refresh_token', outcome: 'ok', reason: 'ok' },
+          { grantType: 'refresh_token', outcome: 'ok', reason: 'idempotent_retry' },
+          { grantType: 'refresh_token', outcome: 'rejected', reason: 'client_id_missing' },
+          { grantType: 'refresh_token', outcome: 'rejected', reason: 'refresh_token_not_found' },
+        ],
+      );
+      for (const entry of completedTokenLogs) {
+        assert.equal(typeof entry['durationMs'], 'number');
+      }
+
+      const serialized = JSON.stringify(logs);
+      for (const forbidden of [
+        pair1.access_token,
+        pair1.refresh_token,
+        pair2.access_token,
+        pair2.refresh_token,
+        authCode,
+        client.client_id,
+        'uid-secret-diag-123',
+        'secret-diag@example.com',
+        pkceVerifier,
+        'SUPER_SECRET_AUTH_HEADER',
+        'mpr_unknown_secret_value_12345',
+      ]) {
+        assert.ok(!serialized.includes(forbidden), `Sensitive value leaked in logs: ${forbidden}`);
+      }
+    } finally {
+      console.info = origInfo;
+      console.warn = origWarn;
+      console.error = origError;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

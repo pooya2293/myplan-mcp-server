@@ -27,6 +27,42 @@ export function computePkceS256Challenge(verifier: string): string {
   return crypto.createHash('sha256').update(verifier, 'ascii').digest('base64url');
 }
 
+export interface RotateRefreshTokenAtomicInput {
+  tokenHash: string;
+  clientId: string;
+  now: number;
+  canonicalResource: string;
+  requestedResource?: string;
+  graceWindowMs: number;
+  encryptedReplacement: string;
+  newAccessRecord: AccessTokenRecord;
+  newRefreshRecord: RefreshTokenRecord;
+  activeUserPatch?: {
+    email: string;
+    emailVerified: boolean;
+    displayName: string | null;
+  };
+}
+
+export type RotateRefreshTokenAtomicResult =
+  | { status: 'rotated'; familyId: string; linkId: string }
+  | {
+      status: 'idempotent_retry';
+      familyId: string;
+      linkId: string;
+      clientId: string;
+      tokenHash: string;
+      resource: string;
+      encryptedReplacement: string;
+    }
+  | { status: 'not_found' }
+  | { status: 'client_mismatch' }
+  | { status: 'resource_mismatch' }
+  | { status: 'expired' }
+  | { status: 'revoked'; familyId: string }
+  | { status: 'account_link_revoked'; familyId: string }
+  | { status: 'reuse_detected'; familyId: string; linkId: string };
+
 /**
  * Storage contract for OAuth 2.1 clients, pending logins, hashed tokens,
  * refresh-token families, and durable MyPlan Firebase UID account links.
@@ -54,6 +90,9 @@ export interface OAuthStore {
   getRefreshToken(rawToken: string): Promise<RefreshTokenRecord | null>;
   markRefreshTokenRotated(tokenHash: string): Promise<void>;
   markRefreshTokenRevoked(tokenHash: string): Promise<void>;
+  rotateRefreshTokenAtomic(
+    input: RotateRefreshTokenAtomicInput,
+  ): Promise<RotateRefreshTokenAtomicResult>;
 
   revokeFamily(familyId: string, reason?: string): Promise<number>;
   revokeToken(rawToken: string, reason?: string): Promise<boolean>;
@@ -202,7 +241,130 @@ export class OAuthTokenStore implements OAuthStore {
 
   async markRefreshTokenRevoked(tokenHash: string): Promise<void> {
     const record = this.refreshTokens.get(tokenHash);
-    if (record) record.revoked = true;
+    if (record) {
+      record.revoked = true;
+      record.encryptedReplacement = null;
+      record.replacementExpiresAt = null;
+    }
+  }
+
+  async rotateRefreshTokenAtomic(
+    input: RotateRefreshTokenAtomicInput,
+  ): Promise<RotateRefreshTokenAtomicResult> {
+    const existing = this.refreshTokens.get(input.tokenHash);
+    if (!existing) {
+      return { status: 'not_found' };
+    }
+    if (existing.clientId !== input.clientId) {
+      return { status: 'client_mismatch' };
+    }
+
+    const link = this.accountLinks.get(existing.linkId);
+    const boundResource = existing.resource ?? link?.resource ?? input.canonicalResource;
+    if (
+      tokenResourceMismatch(boundResource, input.canonicalResource, input.requestedResource)
+    ) {
+      return { status: 'resource_mismatch' };
+    }
+
+    if (existing.revoked) {
+      return { status: 'revoked', familyId: existing.familyId };
+    }
+    if (existing.expiresAt <= input.now) {
+      existing.revoked = true;
+      existing.encryptedReplacement = null;
+      existing.replacementExpiresAt = null;
+      return { status: 'expired' };
+    }
+    if (!link || link.revoked || link.firebaseUid !== existing.firebaseUid) {
+      return { status: 'account_link_revoked', familyId: existing.familyId };
+    }
+
+    if (!existing.rotated) {
+      existing.rotated = true;
+      existing.rotatedAt = input.now;
+      existing.replacedByRefreshHash = input.newRefreshRecord.tokenHash;
+      existing.replacedByAccessHash = input.newAccessRecord.tokenHash;
+      existing.encryptedReplacement = input.encryptedReplacement;
+      existing.replacementExpiresAt = input.now + input.graceWindowMs;
+
+      if (existing.previousRefreshHash) {
+        const previous = this.refreshTokens.get(existing.previousRefreshHash);
+        if (previous) {
+          previous.encryptedReplacement = null;
+          previous.replacementExpiresAt = null;
+        }
+      }
+
+      link.updatedAt = input.now;
+      link.resource = boundResource;
+      if (input.activeUserPatch) {
+        link.email = input.activeUserPatch.email;
+        link.emailVerified = input.activeUserPatch.emailVerified;
+        link.displayName = input.activeUserPatch.displayName;
+      }
+
+      this.accessTokens.set(input.newAccessRecord.tokenHash, {
+        ...input.newAccessRecord,
+        scopes: [...input.newAccessRecord.scopes],
+      });
+      this.refreshTokens.set(input.newRefreshRecord.tokenHash, {
+        ...input.newRefreshRecord,
+        previousRefreshHash: existing.tokenHash,
+        scopes: [...input.newRefreshRecord.scopes],
+      });
+
+      return { status: 'rotated', familyId: link.familyId, linkId: link.linkId };
+    }
+
+    const successor = existing.replacedByRefreshHash
+      ? this.refreshTokens.get(existing.replacedByRefreshHash)
+      : undefined;
+    const withinGrace =
+      typeof existing.rotatedAt === 'number' &&
+      input.graceWindowMs > 0 &&
+      input.now >= existing.rotatedAt - 5_000 &&
+      input.now - existing.rotatedAt <= input.graceWindowMs &&
+      typeof existing.replacementExpiresAt === 'number' &&
+      existing.replacementExpiresAt > input.now;
+    const successorValid = Boolean(
+      successor &&
+        !successor.rotated &&
+        !successor.revoked &&
+        successor.expiresAt > input.now &&
+        successor.familyId === existing.familyId &&
+        successor.clientId === input.clientId,
+    );
+    const hasCiphertext =
+      typeof existing.encryptedReplacement === 'string' &&
+      existing.encryptedReplacement.length > 0;
+
+    if (withinGrace && successorValid && hasCiphertext) {
+      return {
+        status: 'idempotent_retry',
+        familyId: existing.familyId,
+        linkId: existing.linkId,
+        clientId: existing.clientId,
+        tokenHash: existing.tokenHash,
+        resource: boundResource,
+        encryptedReplacement: existing.encryptedReplacement!,
+      };
+    }
+
+    link.revoked = true;
+    link.revokedAt = input.now;
+    link.revokedReason = 'refresh_token_reuse';
+    link.updatedAt = input.now;
+    existing.revoked = true;
+    existing.encryptedReplacement = null;
+    existing.replacementExpiresAt = null;
+    if (successor) {
+      successor.revoked = true;
+      successor.encryptedReplacement = null;
+      successor.replacementExpiresAt = null;
+    }
+
+    return { status: 'reuse_detected', familyId: existing.familyId, linkId: existing.linkId };
   }
 
   async revokeFamily(familyId: string, reason = 'revoked'): Promise<number> {
@@ -225,7 +387,12 @@ export class OAuthTokenStore implements OAuthStore {
     for (const record of this.refreshTokens.values()) {
       if (record.familyId === familyId && !record.revoked) {
         record.revoked = true;
+        record.encryptedReplacement = null;
+        record.replacementExpiresAt = null;
         count += 1;
+      } else if (record.familyId === familyId && record.encryptedReplacement) {
+        record.encryptedReplacement = null;
+        record.replacementExpiresAt = null;
       }
     }
     return count;
@@ -266,7 +433,12 @@ export class OAuthTokenStore implements OAuthStore {
     for (const record of this.refreshTokens.values()) {
       if (record.firebaseUid === firebaseUid && !record.revoked) {
         record.revoked = true;
+        record.encryptedReplacement = null;
+        record.replacementExpiresAt = null;
         count += 1;
+      } else if (record.firebaseUid === firebaseUid && record.encryptedReplacement) {
+        record.encryptedReplacement = null;
+        record.replacementExpiresAt = null;
       }
     }
     return count;
@@ -283,7 +455,29 @@ export class OAuthTokenStore implements OAuthStore {
       if (v.expiresAt <= now) this.accessTokens.delete(k);
     }
     for (const [k, v] of this.refreshTokens.entries()) {
-      if (v.expiresAt <= now) this.refreshTokens.delete(k);
+      if (v.expiresAt <= now) {
+        this.refreshTokens.delete(k);
+      } else if (
+        typeof v.replacementExpiresAt === 'number' &&
+        v.replacementExpiresAt <= now
+      ) {
+        v.encryptedReplacement = null;
+        v.replacementExpiresAt = null;
+      }
     }
   }
+}
+
+export function tokenResourceMismatch(
+  boundResource: string,
+  canonicalResource: string,
+  requestedResource?: string,
+): boolean {
+  if (!boundResource || boundResource !== canonicalResource) {
+    return true;
+  }
+  if (requestedResource !== undefined && requestedResource !== boundResource) {
+    return true;
+  }
+  return false;
 }

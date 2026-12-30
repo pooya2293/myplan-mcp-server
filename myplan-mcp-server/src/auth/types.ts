@@ -94,6 +94,12 @@ export interface RefreshTokenRecord {
   resource?: string;
   expiresAt: number;
   rotated: boolean;
+  rotatedAt?: number;
+  previousRefreshHash?: string;
+  replacedByRefreshHash?: string;
+  replacedByAccessHash?: string;
+  encryptedReplacement?: string | null;
+  replacementExpiresAt?: number | null;
   revoked: boolean;
 }
 

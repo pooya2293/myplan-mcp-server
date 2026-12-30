@@ -17,14 +17,106 @@ import {
   type RegisteredClient,
 } from './types.js';
 
+export const REFRESH_ROTATION_GRACE_MS = 30_000;
+const REPLACEMENT_CIPHER_VERSION = 'v1';
+const REPLACEMENT_HKDF_SALT = 'myplan-mcp-oauth-refresh-v1';
+const REPLACEMENT_HKDF_INFO = 'refresh-replacement-aes-256-gcm';
+
 export class OAuthError extends Error {
   constructor(
     public readonly oauthError: string,
     message: string,
     public readonly statusCode = 400,
+    public readonly diagnosticReason?: string,
   ) {
     super(message);
     this.name = 'OAuthError';
+  }
+}
+
+export function deriveRefreshEncryptionKey(tokenSigningSecret: string): Buffer {
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      Buffer.from(tokenSigningSecret, 'utf8'),
+      Buffer.from(REPLACEMENT_HKDF_SALT, 'utf8'),
+      Buffer.from(REPLACEMENT_HKDF_INFO, 'utf8'),
+      32,
+    ),
+  );
+}
+
+function buildReplacementAad(tokenHash: string, familyId: string, clientId: string): Buffer {
+  return Buffer.from(`${REPLACEMENT_CIPHER_VERSION}|${tokenHash}|${familyId}|${clientId}`, 'utf8');
+}
+
+export function encryptReplacementTokenPair(
+  pair: TokenPairResponse,
+  binding: { tokenHash: string; familyId: string; clientId: string },
+  encryptionKey: Buffer,
+): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv);
+  cipher.setAAD(buildReplacementAad(binding.tokenHash, binding.familyId, binding.clientId));
+  const plaintext = Buffer.from(JSON.stringify(pair), 'utf8');
+  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return [
+    REPLACEMENT_CIPHER_VERSION,
+    iv.toString('base64url'),
+    authTag.toString('base64url'),
+    ciphertext.toString('base64url'),
+  ].join('.');
+}
+
+export function decryptReplacementTokenPair(
+  encoded: string,
+  binding: { tokenHash: string; familyId: string; clientId: string },
+  encryptionKey: Buffer,
+): TokenPairResponse | null {
+  const parts = encoded.split('.');
+  if (parts.length !== 4 || parts[0] !== REPLACEMENT_CIPHER_VERSION) {
+    return null;
+  }
+  const [, ivB64, tagB64, ctB64] = parts;
+  if (!ivB64 || !tagB64 || !ctB64) {
+    return null;
+  }
+  try {
+    const iv = Buffer.from(ivB64, 'base64url');
+    const authTag = Buffer.from(tagB64, 'base64url');
+    const ciphertext = Buffer.from(ctB64, 'base64url');
+    if (iv.length !== 12 || authTag.length !== 16 || ciphertext.length === 0) {
+      return null;
+    }
+    const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey, iv);
+    decipher.setAAD(buildReplacementAad(binding.tokenHash, binding.familyId, binding.clientId));
+    decipher.setAuthTag(authTag);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const parsed: unknown = JSON.parse(plaintext.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return null;
+    }
+    const candidate = parsed as Record<string, unknown>;
+    if (
+      typeof candidate['access_token'] !== 'string' ||
+      candidate['token_type'] !== 'Bearer' ||
+      typeof candidate['expires_in'] !== 'number' ||
+      !Number.isFinite(candidate['expires_in']) ||
+      typeof candidate['refresh_token'] !== 'string' ||
+      typeof candidate['scope'] !== 'string'
+    ) {
+      return null;
+    }
+    return {
+      access_token: candidate['access_token'],
+      token_type: 'Bearer',
+      expires_in: candidate['expires_in'],
+      refresh_token: candidate['refresh_token'],
+      scope: candidate['scope'],
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -100,12 +192,14 @@ function isAllowedLoopbackCallbackUri(uri: string, parsed: URL): boolean {
 
 export class OAuthService {
   private readonly seedPromise: Promise<void>;
+  private readonly refreshEncryptionKey: Buffer;
 
   constructor(
     private readonly config: ServerConfig,
     private readonly store: OAuthStore,
     private readonly verifier: IdentityVerifier | null,
   ) {
+    this.refreshEncryptionKey = deriveRefreshEncryptionKey(config.tokenSigningSecret);
     // Seed any pre-configured allowed clients with no hardcoded secrets.
     this.seedPromise = this.seedAllowedClients();
   }
@@ -862,14 +956,14 @@ export class OAuthService {
     await this.ensureSeeded();
     const client = await this.store.getClient(clientId);
     if (!client) {
-      throw new OAuthError('invalid_client', 'Unknown client_id.', 401);
+      throw new OAuthError('invalid_client', 'Unknown client_id.', 401, 'client_not_found');
     }
     if (client.clientSecretHash) {
       if (
         !clientSecret ||
         !timingSafeEqualHex(client.clientSecretHash, sha256Hex(clientSecret))
       ) {
-        throw new OAuthError('invalid_client', 'Invalid client_secret.', 401);
+        throw new OAuthError('invalid_client', 'Invalid client_secret.', 401, 'client_secret_invalid');
       }
     }
     return client;
@@ -944,28 +1038,57 @@ export class OAuthService {
 
     const record = await this.store.consumeAuthCode(params.code);
     if (!record) {
-      throw new OAuthError('invalid_grant', 'Authorization code is invalid, used, or expired.');
+      throw new OAuthError(
+        'invalid_grant',
+        'Authorization code is invalid, used, or expired.',
+        400,
+        'auth_code_invalid',
+      );
     }
     if (record.clientId !== params.client_id) {
-      throw new OAuthError('invalid_grant', 'Authorization code was issued to a different client.');
+      throw new OAuthError(
+        'invalid_grant',
+        'Authorization code was issued to a different client.',
+        400,
+        'auth_code_invalid',
+      );
     }
     if (record.redirectUri !== params.redirect_uri) {
-      throw new OAuthError('invalid_grant', 'redirect_uri does not match authorization request.');
+      throw new OAuthError(
+        'invalid_grant',
+        'redirect_uri does not match authorization request.',
+        400,
+        'auth_code_invalid',
+      );
     }
 
     const expectedChallenge = computePkceS256Challenge(params.code_verifier);
     if (!timingSafeEqualHex(record.codeChallenge, expectedChallenge)) {
-      throw new OAuthError('invalid_grant', 'PKCE code_verifier verification failed.');
+      throw new OAuthError(
+        'invalid_grant',
+        'PKCE code_verifier verification failed.',
+        400,
+        'pkce_failed',
+      );
     }
 
     const boundResource = this.validateResource(record.resource);
     if (params.resource !== undefined && params.resource.trim().length > 0) {
-      const requestedResource = this.validateResource(params.resource);
+      let requestedResource: string;
+      try {
+        requestedResource = this.validateResource(params.resource);
+      } catch (err) {
+        if (err instanceof OAuthError) {
+          throw new OAuthError(err.oauthError, err.message, err.statusCode, 'resource_mismatch');
+        }
+        throw err;
+      }
       if (requestedResource !== boundResource) {
         throw new OAuthError(
           'invalid_target',
           'Requested resource does not match authorization code resource.',
           400,
+          'resource_mismatch',
         );
       }
     }
@@ -1003,91 +1126,282 @@ export class OAuthService {
     });
   }
 
-  async rotateRefreshToken(params: {
-    refresh_token: string;
-    client_id: string;
-    client_secret?: string;
-    resource?: string;
-  }): Promise<TokenPairResponse> {
+  async rotateRefreshToken(
+    params: {
+      refresh_token: string;
+      client_id: string;
+      client_secret?: string;
+      resource?: string;
+    },
+    options?: {
+      now?: number;
+      onOutcomeReason?: (reason: 'ok' | 'idempotent_retry') => void;
+    },
+  ): Promise<TokenPairResponse> {
     await this.verifyClientCredentials(params.client_id, params.client_secret);
 
-    const existing = await this.store.getRefreshToken(params.refresh_token);
-    if (!existing) {
-      throw new OAuthError('invalid_grant', 'Invalid refresh token.');
-    }
-    if (existing.clientId !== params.client_id) {
-      throw new OAuthError('invalid_grant', 'Refresh token client mismatch.', 401);
-    }
+    const now = options?.now ?? Date.now();
+    const canonicalResource = this.getCanonicalResourceUri();
 
-    // Reuse detection: if an already-rotated or revoked refresh token is presented,
-    // revoke the entire token family and account link immediately to neutralize replay attacks.
-    if (existing.rotated || existing.revoked) {
-      await this.store.revokeFamily(existing.familyId, 'refresh_token_reuse');
-      throw new OAuthError(
-        'invalid_grant',
-        'Refresh token reuse detected. Token family has been revoked.',
-        401,
-      );
-    }
-    if (existing.expiresAt <= Date.now()) {
-      await this.store.markRefreshTokenRevoked(existing.tokenHash);
-      throw new OAuthError('invalid_grant', 'Refresh token has expired.');
-    }
-
-    // Enforce durable server-side account link state on every refresh.
-    const link = await this.store.getAccountLink(existing.linkId);
-    if (!link || link.revoked || link.firebaseUid !== existing.firebaseUid) {
-      await this.store.revokeFamily(existing.familyId, 'account_link_revoked');
-      throw new OAuthError('invalid_grant', 'Connection has been revoked.', 401);
-    }
-
-    const boundResource = this.validateResource(existing.resource ?? link.resource);
+    let requestedResource: string | undefined;
     if (params.resource !== undefined && params.resource.trim().length > 0) {
-      const requestedResource = this.validateResource(params.resource);
-      if (requestedResource !== boundResource) {
-        throw new OAuthError(
-          'invalid_target',
-          'Requested resource does not match refresh token resource.',
-          400,
-        );
+      try {
+        requestedResource = this.validateResource(params.resource);
+      } catch (err) {
+        if (err instanceof OAuthError) {
+          throw new OAuthError(err.oauthError, err.message, err.statusCode, 'resource_mismatch');
+        }
+        throw err;
       }
     }
 
-    // Ensure the linked Firebase user still exists and is not disabled.
-    if (this.verifier) {
+    // Preliminary read-only check before any external Firebase Auth network call.
+    // Never mutates state or revokes any family for invalid client/resource requests.
+    let existing;
+    let preliminaryLink;
+    try {
+      existing = await this.store.getRefreshToken(params.refresh_token);
+      if (!existing) {
+        throw new OAuthError('invalid_grant', 'Invalid refresh token.', 400, 'refresh_token_not_found');
+      }
+      if (existing.clientId !== params.client_id) {
+        throw new OAuthError(
+          'invalid_grant',
+          'Refresh token client mismatch.',
+          401,
+          'refresh_token_client_mismatch',
+        );
+      }
+      preliminaryLink = await this.store.getAccountLink(existing.linkId);
+    } catch (err) {
+      if (err instanceof OAuthError) throw err;
+      throw new OAuthError(
+        'temporarily_unavailable',
+        'Token refresh is temporarily unavailable. Please retry.',
+        503,
+        'unexpected_error',
+      );
+    }
+
+    const preliminaryResource = existing.resource ?? preliminaryLink?.resource ?? canonicalResource;
+    if (
+      !preliminaryResource ||
+      preliminaryResource !== canonicalResource ||
+      (requestedResource !== undefined && requestedResource !== preliminaryResource)
+    ) {
+      throw new OAuthError(
+        'invalid_target',
+        'Requested resource does not match refresh token resource.',
+        400,
+        'resource_mismatch',
+      );
+    }
+
+    // Verify linked Firebase user strictly OUTSIDE the Firestore transaction and ONLY
+    // when the token is eligible for a fresh rotation (not already rotated/revoked/expired).
+    let activeUserPatch:
+      | { email: string; emailVerified: boolean; displayName: string | null }
+      | undefined;
+    if (
+      this.verifier &&
+      !existing.rotated &&
+      !existing.revoked &&
+      existing.expiresAt > now &&
+      preliminaryLink &&
+      !preliminaryLink.revoked &&
+      preliminaryLink.firebaseUid === existing.firebaseUid
+    ) {
       try {
-        const activeUser = await this.verifier.assertFirebaseUserActive(link.firebaseUid);
-        link.email = activeUser.email || link.email;
-        link.emailVerified = Boolean(link.emailVerified) && activeUser.emailVerified === true;
-        link.displayName = activeUser.displayName ?? link.displayName;
+        const activeUser = await this.verifier.assertFirebaseUserActive(preliminaryLink.firebaseUid);
+        activeUserPatch = {
+          email: activeUser.email || preliminaryLink.email,
+          emailVerified:
+            Boolean(preliminaryLink.emailVerified) && activeUser.emailVerified === true,
+          displayName: activeUser.displayName ?? preliminaryLink.displayName,
+        };
       } catch (err) {
         if (
           err instanceof IdentityVerificationError &&
           (err.code === 'user_not_found' || err.code === 'user_disabled')
         ) {
-          await this.store.revokeAccountLink(link.linkId, err.code);
-          throw new OAuthError('invalid_grant', err.message, 401);
+          await this.store.revokeAccountLink(preliminaryLink.linkId, err.code);
+          throw new OAuthError('invalid_grant', err.message, 401, 'account_link_revoked');
         }
-        throw new OAuthError('server_error', 'Unable to verify linked MyPlan account status.', 500);
+        throw new OAuthError(
+          'temporarily_unavailable',
+          'Unable to verify linked MyPlan account status. Please retry.',
+          503,
+          'firebase_check_failed',
+        );
       }
     }
 
-    await this.store.markRefreshTokenRotated(existing.tokenHash);
-    link.updatedAt = Date.now();
-    link.resource = boundResource;
-    await this.store.saveAccountLink(link);
+    // Pre-generate all identifiers, opaque tokens, hashes, and encrypted replacement payload
+    // BEFORE entering the Firestore transaction so automatic retries stay pure and deterministic.
+    const scopes = preliminaryLink ? [...preliminaryLink.scopes] : [...existing.scopes];
+    const email = activeUserPatch?.email ?? preliminaryLink?.email ?? existing.email;
+    const emailVerified =
+      activeUserPatch?.emailVerified ??
+      (preliminaryLink?.emailVerified === true || existing.emailVerified === true);
+    const displayName =
+      activeUserPatch?.displayName ?? preliminaryLink?.displayName ?? existing.displayName;
 
-    return this.mintTokenPair({
-      familyId: link.familyId,
-      linkId: link.linkId,
-      clientId: link.clientId,
-      firebaseUid: link.firebaseUid,
-      email: link.email,
-      emailVerified: link.emailVerified === true,
-      displayName: link.displayName,
-      scopes: link.scopes,
-      resource: boundResource,
-    });
+    const rawAccess = generateOpaqueToken('mpa');
+    const rawRefresh = generateOpaqueToken('mpr');
+    const replacementPair: TokenPairResponse = {
+      access_token: rawAccess,
+      token_type: 'Bearer',
+      expires_in: this.config.accessTokenTtlSeconds,
+      refresh_token: rawRefresh,
+      scope: scopes.join(' '),
+    };
+
+    const encryptedReplacement = encryptReplacementTokenPair(
+      replacementPair,
+      {
+        tokenHash: existing.tokenHash,
+        familyId: existing.familyId,
+        clientId: existing.clientId,
+      },
+      this.refreshEncryptionKey,
+    );
+
+    const newAccessRecord = {
+      tokenId: crypto.randomUUID(),
+      tokenHash: sha256Hex(rawAccess),
+      familyId: existing.familyId,
+      linkId: existing.linkId,
+      clientId: existing.clientId,
+      firebaseUid: existing.firebaseUid,
+      email,
+      emailVerified,
+      displayName,
+      scopes,
+      resource: preliminaryResource,
+      expiresAt: now + this.config.accessTokenTtlSeconds * 1000,
+      revoked: false,
+    };
+
+    const newRefreshRecord = {
+      tokenId: crypto.randomUUID(),
+      tokenHash: sha256Hex(rawRefresh),
+      familyId: existing.familyId,
+      linkId: existing.linkId,
+      clientId: existing.clientId,
+      firebaseUid: existing.firebaseUid,
+      email,
+      emailVerified,
+      displayName,
+      scopes,
+      resource: preliminaryResource,
+      expiresAt: now + this.config.refreshTokenTtlSeconds * 1000,
+      rotated: false,
+      previousRefreshHash: existing.tokenHash,
+      revoked: false,
+    };
+
+    let txResult;
+    try {
+      txResult = await this.store.rotateRefreshTokenAtomic({
+        tokenHash: existing.tokenHash,
+        clientId: params.client_id,
+        now,
+        canonicalResource,
+        requestedResource,
+        graceWindowMs: REFRESH_ROTATION_GRACE_MS,
+        encryptedReplacement,
+        newAccessRecord,
+        newRefreshRecord,
+        activeUserPatch,
+      });
+    } catch {
+      throw new OAuthError(
+        'temporarily_unavailable',
+        'Token rotation is temporarily unavailable. Please retry.',
+        503,
+        'unexpected_error',
+      );
+    }
+
+    switch (txResult.status) {
+      case 'rotated':
+        options?.onOutcomeReason?.('ok');
+        return replacementPair;
+
+      case 'idempotent_retry': {
+        const decrypted = decryptReplacementTokenPair(
+          txResult.encryptedReplacement,
+          {
+            tokenHash: txResult.tokenHash,
+            familyId: txResult.familyId,
+            clientId: txResult.clientId,
+          },
+          this.refreshEncryptionKey,
+        );
+        if (!decrypted) {
+          throw new OAuthError(
+            'temporarily_unavailable',
+            'Unable to replay refresh token rotation. Please retry.',
+            503,
+            'unexpected_error',
+          );
+        }
+        options?.onOutcomeReason?.('idempotent_retry');
+        return decrypted;
+      }
+
+      case 'not_found':
+        throw new OAuthError('invalid_grant', 'Invalid refresh token.', 400, 'refresh_token_not_found');
+
+      case 'client_mismatch':
+        throw new OAuthError(
+          'invalid_grant',
+          'Refresh token client mismatch.',
+          401,
+          'refresh_token_client_mismatch',
+        );
+
+      case 'resource_mismatch':
+        throw new OAuthError(
+          'invalid_target',
+          'Requested resource does not match refresh token resource.',
+          400,
+          'resource_mismatch',
+        );
+
+      case 'expired':
+        throw new OAuthError('invalid_grant', 'Refresh token has expired.', 400, 'refresh_token_expired');
+
+      case 'revoked':
+        throw new OAuthError(
+          'invalid_grant',
+          'Refresh token has been revoked.',
+          401,
+          'refresh_token_reuse',
+        );
+
+      case 'account_link_revoked':
+        await this.store.revokeFamily(txResult.familyId, 'account_link_revoked').catch(() => {
+          // Account link is already revoked; best-effort sweep.
+        });
+        throw new OAuthError(
+          'invalid_grant',
+          'Connection has been revoked.',
+          401,
+          'account_link_revoked',
+        );
+
+      case 'reuse_detected':
+        await this.store.revokeFamily(txResult.familyId, 'refresh_token_reuse').catch(() => {
+          // Account link revocation already committed atomically inside transaction.
+        });
+        throw new OAuthError(
+          'invalid_grant',
+          'Refresh token reuse detected. Token family has been revoked.',
+          401,
+          'refresh_token_reuse',
+        );
+    }
   }
 
   async revoke(rawToken: string): Promise<{ revoked: boolean }> {
